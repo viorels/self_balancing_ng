@@ -157,7 +157,8 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
             tel = ctrl.get_telemetry()
             log.append((t, math.degrees(s.true_pitch), s.position,
                         tel.get('u_drive', 0.0), tel.get('u_triplet', 0.0),
-                        tel.get('mode_4wd', -1), tel.get('step_phase', -1),
+                        tel.get('mode_4wd', -1),
+                        tel.get('step_phase', -1) + 10 * tel.get('step2_phase', 0),
                         math.degrees(s.triplet_angle_L),
                         math.degrees(s.triplet_angle_R),
                         float(data.qpos[0]), float(data.qpos[2]),
@@ -237,8 +238,13 @@ def main():
             for part in parents:
                 obj = getattr(obj, part)
             cur = getattr(obj, leaf)
-            setattr(obj, leaf, type(cur)(val) if not isinstance(cur, bool)
-                    else val.lower() in ('1', 'true', 'yes'))
+            if isinstance(cur, bool):
+                new = val.lower() in ('1', 'true', 'yes')
+            elif isinstance(cur, list):
+                new = [float(v) for v in val.split(',')]
+            else:
+                new = type(cur)(val)
+            setattr(obj, leaf, new)
         duration = max(args.duration, 14.0) if name == 'stairs' else args.duration
         res = run(cfg, name, duration, verbose=args.verbose,
                   push_ns=args.push, speed=args.speed, mode=args.mode,

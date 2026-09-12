@@ -175,7 +175,7 @@ class MPCConfig:
     #     roll the cluster so the upper wheel lands on the tread ---
     step_enabled: bool = True
     step_min_height: float = 0.03      # m — smaller bumps are just driven over
-    step_max_height: float = 0.09      # m — taller obstacles: stop instead
+    step_max_height: float = 0.09      # m — taller risers are climbed in 2WD
     step_trigger_gap: float = 0.04     # m — front wheel edge to riser distance
     step_approach_speed: float = 0.2   # m/s — velocity cap when a riser is near
     step_approach_distance: float = 0.45  # m — from the hub, where the cap applies
@@ -204,6 +204,28 @@ class MPCConfig:
     step_lean_damping: float = 2.0     # Nm per m/s of backward base velocity
     step_hub_limit: float = 5.0        # Nm — total hub torque cap while rolling
     step_lin_clip: float = 1.35        # rad — linearisation clip while rolling
+    step_brake_decel: float = 0.25     # m/s² — approach speed taper toward any step
+                                       #        (probe range 0.42 m bounds the runway)
+    # --- 2WD step manoeuvre: partial flip onto the tread.  In 2WD the two
+    #     flying wheels sit 1.5*R above ground, so risers up to ~0.18 m are
+    #     reachable; rotate the hubs by 120° - asin(h / (sqrt(3) R)) and the
+    #     front flying wheel lands on the tread in a clean 2WD stance ---
+    step2_enabled: bool = True
+    step2_min_height: float = 0.07     # m — smaller risers: 4WD roll or hold
+    step2_max_height: float = 0.15     # m — ceiling is 1.5*R = 0.18; keep margin
+    step2_trigger_gap: float = 0.03    # m — riser distance from the wheel edge (r)
+    step2_lean: float = 0.25           # rad — forward lean banked before the sweep
+                                       #       (its reaction pitches the body back)
+    step2_lean_time: float = 0.35      # s
+    step2_rotate_time: float = 0.8     # s — much slower than the 0.25 s emergency
+                                       #     flip: less reaction torque on the body
+    step2_pull_time: float = 0.8       # s — leg pull over the landed wheel
+    step2_timeout: float = 1.2         # s — give up on a rotation after this
+    step2_settle_time: float = 0.5     # s
+    step2_press: float = 0.4           # Nm — forward drive-reference bias during
+                                       #      the catch (see press_drive)
+    step2_auto_transition: bool = True  # 4WD with a climbable riser ahead: go 2WD
+    step2_auto_distance: float = 0.7   # m — riser distance that triggers the shift
 
 
 @dataclass
@@ -245,7 +267,7 @@ class TerrainConfig:
     stair_num_steps: int = 2
     stair_step_depth: float = 0.20     # m
     stair_step_height: List[float] = field(
-        default_factory=lambda: [0.05, 0.05])
+        default_factory=lambda: [0.1, 0.1])
     stair_width: float = 0.6           # m
     stair_start_x: float = 0.5         # m
     # Forward-looking terrain probe (ToF model, see TribotBalanceBot._probe_terrain)

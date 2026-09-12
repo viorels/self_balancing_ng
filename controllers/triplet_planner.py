@@ -93,6 +93,21 @@ class StepPhase:
     SETTLE = 3
 
 
+class Step2Phase:
+    """Stair step manoeuvre (2WD): partial flip onto the tread.
+
+    Rolling into the riser, both hubs rotate forward by
+    120 deg - asin(h / (sqrt(3) R)) so the flying front wheel lands on
+    the tread; the robot re-latches in a clean 2WD stance one wheel
+    further, ready for the next riser.
+    """
+    NONE = 0
+    ARM = 1
+    ROTATE = 2
+    PULL = 3
+    SETTLE = 4
+
+
 @dataclass
 class PlannerOutput:
     phi_ref_L: float          # unwrapped hub joint reference, left (rad)
@@ -110,6 +125,9 @@ class PlannerOutput:
     t_capture: float
     # Stair step manoeuvre
     step_phase: int = StepPhase.NONE
+    step2_phase: int = Step2Phase.NONE
+    pin_odometry: bool = False         # blocked wheel: pin the position states
+    press_drive: bool = False          # 2WD step: constant forward drive press
     theta_ref: float | None = None     # pitch reference override (rad)
     lam_ref: float | None = None       # leg angle reference override (rad)
     lam_rate: float = 0.0
@@ -181,6 +199,31 @@ class TripletPlanner:
         self._lam_ramp = _Ramp()
         self.hold_for_drop = False
 
+        # 2WD step manoeuvre (partial flip onto the tread)
+        self.step2_enabled = m.step2_enabled
+        self.step2_min_h = m.step2_min_height
+        self.step2_max_h = m.step2_max_height
+        self.step2_gap = m.step2_trigger_gap
+        self.step2_lean = m.step2_lean
+        self.T_step2_lean = m.step2_lean_time
+        self.T_step2_rotate = m.step2_rotate_time
+        self.T_step2_pull = m.step2_pull_time
+        self.step2_timeout = m.step2_timeout
+        self.T_step2_settle = m.step2_settle_time
+        self.step2_auto = m.step2_auto_transition
+        self.step2_auto_dist = m.step2_auto_distance
+        self.brake_decel = m.step_brake_decel
+        self.front_edge_2wd = plant.p.r
+        self.step2_phase = Step2Phase.NONE
+        self._step2_t0 = 0.0
+        self._step2_height = 0.0
+        self._step2_touch = _PI_3
+        self._step2_L0 = 0.0
+        self._step2_R0 = 0.0
+        self._step2_reset = False
+        self._lam2_track = 0.0
+        self._last_t2 = 0.0
+
         # Effective pendulum used for the DCM: whole robot about the contact.
         m_pole, self.L, _ = plant.composite_pendulum()
         self.mgl = m_pole * plant.p.g * self.L
@@ -215,6 +258,8 @@ class TripletPlanner:
         self._lam_ramp = _Ramp()
         self.hold_for_drop = False
         self._rest_since = 0.0
+        self.step2_phase = Step2Phase.NONE
+        self._step2_reset = False
 
     def initialise(self, phi_L: float, phi_R: float):
         """Latch references from the first encoder reading (snapped to 60 deg)."""
@@ -236,7 +281,8 @@ class TripletPlanner:
         """Start an asymmetric 4WD<->2WD transition."""
         if not self._initialised or mode == self.mode:
             return
-        if self.phase == FlipPhase.FLIPPING or self.step_phase != StepPhase.NONE:
+        if self.phase == FlipPhase.FLIPPING or self.step_phase != StepPhase.NONE \
+                or self.step2_phase != Step2Phase.NONE:
             return
         L, R = self._ramp_L.value, self._ramp_R.value
         if mode == DriveMode.TWO_WD:
@@ -296,7 +342,13 @@ class TripletPlanner:
         # The riser must still be in front of the front wheel: a height
         # change reported closer than the wheel's leading edge is one the
         # wheel has already climbed (probe under the hub lags the wheel).
-        in_front = terrain_dist >= self.front_edge_4wd - 0.05
+        # The leading edge depends on the stance: in 2WD the wheel is
+        # straight under the hub (edge = r), in 4WD it is half a leg
+        # forward.  Using the 4WD edge in 2WD released the hold before
+        # the wheel ever reached the riser.
+        front_edge = (self.front_edge_2wd if self.mode == DriveMode.TWO_WD
+                      else self.front_edge_4wd)
+        in_front = terrain_dist >= front_edge - 0.05
         riser_close = in_front and (terrain_dist <= self.front_edge_4wd + self.step_gap)
         climbable = self.step_min_h <= terrain_height <= self.step_max_h
         descendable = (self.step_down_enabled
@@ -320,19 +372,43 @@ class TripletPlanner:
             can_step = (self.step_enabled and steady_4wd
                         and t - self._rest_since >= self.T_step_rest)
             obstacle_ahead = (abs(terrain_height) > self.step_min_h and in_front
-                              and terrain_dist <= self.front_edge_4wd + 2.0 * self.step_gap)
-            # Slow down on the approach so the wheel meets the riser gently.
+                              and terrain_dist <= front_edge + 2.0 * self.step_gap)
+            # Slow down on the approach so the wheel meets the riser gently:
+            # taper the velocity cap with the distance left to brake in, so
+            # fast approaches decelerate early instead of hitting a fixed
+            # cap too late to matter.
             self.v_cap = float('inf')
-            if climbable and terrain_dist <= self.step_approach_distance:
-                self.v_cap = self.step_approach_speed
+            if abs(terrain_height) > self.step_min_h and math.isfinite(terrain_dist):
+                d_gap = max(0.0, terrain_dist - front_edge - self.step_gap)
+                self.v_cap = max(self.step_approach_speed,
+                                 math.sqrt(2.0 * self.brake_decel * d_gap))
+            # A riser the 2WD partial flip can climb is not an obstacle.
+            # The 4WD roll stays primary for the heights it is proven at
+            # (<= step_max_height); step2 takes only what 4WD cannot.
+            step2_handles = (self.step2_enabled
+                             and terrain_height <= self.step2_max_h
+                             and ((self.mode == DriveMode.TWO_WD
+                                   and terrain_height >= self.step2_min_h)
+                                  or (self.step2_auto
+                                      and self.mode == DriveMode.FOUR_WD
+                                      and terrain_height > self.step_max_h)))
             # Stop in front of anything we cannot step over: a drop when
-            # descending is off, any riser in 2WD or mid-transition, and
-            # obstacles taller than the manoeuvre handles.
-            self.hold_for_drop = driving_fwd and obstacle_ahead and (
-                (terrain_height < 0.0 and (self.drop_hold and not descendable))
-                or (terrain_height > 0.0 and not (can_step and climbable))
-                or (terrain_height < 0.0 and descendable and not can_step))
-            if (can_step and driving_fwd and riser_close and climbable):
+            # descending is off, any riser mid-transition, and obstacles
+            # taller than the manoeuvres handle.
+            self.hold_for_drop = driving_fwd and obstacle_ahead \
+                and not step2_handles and (
+                    (terrain_height < 0.0 and (self.drop_hold and not descendable))
+                    or (terrain_height > 0.0 and not (can_step and climbable))
+                    or (terrain_height < 0.0 and descendable and not can_step))
+            # Risers beyond the 4WD roll's reach are climbed in 2WD (its
+            # ceiling is 1.5 R vs R): shift down before them.
+            if (steady_4wd and driving_fwd and self.step2_enabled
+                    and self.step2_auto
+                    and self.step_max_h < terrain_height <= self.step2_max_h
+                    and terrain_dist <= self.step2_auto_dist):
+                self.request_mode(DriveMode.TWO_WD, t)
+            if (can_step and driving_fwd and riser_close and climbable
+                    and not (step2_handles and terrain_height > 0.0)):
                 self.step_phase = StepPhase.LEAN
                 self._step_t0 = t
                 self._step_height = terrain_height
@@ -472,11 +548,184 @@ class TripletPlanner:
                 hi = mid
         return 0.5 * (lo + hi)
 
+    # ------------------------------------------------------------------
+    # 2WD step manoeuvre (partial flip onto the tread)
+    # ------------------------------------------------------------------
+
+    def landing_hub_rotation(self, step_height: float) -> float:
+        """
+        Cluster rotation at which the flying front wheel of a 2WD stance
+        touches a tread `step_height` above the pivot wheel's ground.
+        The wheels sit 120 deg apart, so after rotating by `d` from the
+        wheel-down stance the flying wheel is sqrt(3) R sin(60 deg - d)
+        above the pivot contact:
+            d_touch = 60 deg - asin(h / (sqrt(3) R))
+        60 deg at h = 0 (the flat-ground flip touches halfway through its
+        120 deg sweep), shrinking to 0 at the 1.5 R ceiling.  The sweep
+        always continues to the full 120 deg: past the touch it pivots
+        about the freshly landed wheel, pulling the robot up onto the
+        tread at exact 2WD parity.
+        """
+        R = self.plant.p.R
+        s = min(max(step_height, 0.0), 0.99 * 1.5 * R) / (math.sqrt(3.0) * R)
+        return _PI_3 - math.asin(s)
+
+    def _start_rotation(self, t):
+        """Begin the forward flip onto the tread (ROTATE phase).
+
+        The sweep is a full 120 deg regardless of height: the flying
+        wheel touches the tread at `landing_hub_rotation(h)`, and the
+        remainder of the sweep pivots the cluster about the freshly
+        landed wheel, pulling the robot up onto the tread and ending at
+        exact 2WD parity one wheel further.
+        """
+        self._step2_L0 = self._ramp_L.value
+        self._step2_R0 = self._ramp_R.value
+        self._step2_touch = self.landing_hub_rotation(self._step2_height)
+        self._ramp_L.start(t, self._step2_L0, self._step2_L0 - _2PI_3,
+                           self.T_step2_rotate)
+        self._ramp_R.start(t, self._step2_R0, self._step2_R0 - _2PI_3,
+                           self.T_step2_rotate)
+        self.step2_phase = Step2Phase.ROTATE
+        self._step2_t0 = t
+
+    def _step2_update(self, t, theta, theta_dot, lam, lam_dot, v_cmd, v_meas,
+                      terrain_dist, terrain_height):
+        """
+        Advance the 2WD stair-step state machine.  Returns a dict of
+        overrides for the controller (see PlannerOutput fields).
+
+        Runs only in steady 2WD while rolling forward into a climbable
+        riser:
+          ROTATE both hubs sweep forward by the landing rotation for the
+                 measured height; the flip PD owns the hub torque and the
+                 flying front wheel lands on the tread.  The drive is
+                 pinned to a damper on backward base motion (as in the
+                 4WD lean) so the rotation's reaction cannot scoot the
+                 base away from the riser — the pivot wheel stays in the
+                 corner and the body is carried forward over it.  Note
+                 dwelling at the riser without rotating is unstable:
+                 forward drive torque against the blocked wheel only
+                 pitches the body backward, so the rotation starts as
+                 soon as the riser is at the wheel;
+          SETTLE hub references snap to the next 60 deg multiple (2WD
+                 parity is preserved) and normal 2WD balancing stands the
+                 robot up on the new wheel.
+        """
+        out = {}
+        steady_2wd = (self.mode == DriveMode.TWO_WD
+                      and not (self._ramp_L.active or self._ramp_R.active)
+                      and self.phase == FlipPhase.NORMAL)
+        driving_fwd = v_cmd > 0.05
+        climbable = (self.step2_enabled
+                     and self.step2_min_h <= terrain_height <= self.step2_max_h)
+        # Trigger only after the approach taper has actually slowed the
+        # robot: an ARM lean started at speed lands the manoeuvre with
+        # too much momentum.
+        slow_enough = v_meas < 1.5 * self.step_approach_speed
+        riser_close = terrain_dist <= self.front_edge_2wd + self.step2_gap
+
+        if self.step2_phase == Step2Phase.NONE:
+            if steady_2wd and driving_fwd and climbable and riser_close \
+                    and slow_enough:
+                self._step2_height = terrain_height
+                self._theta_ramp.start(t, theta, self.step2_lean,
+                                       self.T_step2_lean)
+                self.step2_phase = Step2Phase.ARM
+                self._step2_t0 = t
+        elif self.step2_phase == Step2Phase.ARM:
+            # Lean the body forward before rotating: the sweep's reaction
+            # torque pitches the body BACKWARD (the emergency flip relies
+            # on this to brake a forward fall), so a deliberate step must
+            # bank a forward lean first or it lands falling backward off
+            # the step.  Leaning is a normal 2WD move - no drive pin, the
+            # MPC shifts the leg / rolls the base as needed (the wheel is
+            # still free to roll backward in the gap to the riser).
+            th_ref, _ = self._theta_ramp.update(t)
+            out.update(theta_ref=th_ref, relax=True)
+            leaned = (not self._theta_ramp.active
+                      and theta >= 0.8 * self.step2_lean
+                      and theta_dot >= -0.2)
+            timed_out = t - self._step2_t0 > self.T_step2_lean + 0.6
+            if self.phase != FlipPhase.NORMAL:
+                self.step2_phase = Step2Phase.NONE   # a flip took over
+            elif leaned or timed_out:
+                self._start_rotation(t)
+        elif self.step2_phase == Step2Phase.ROTATE:
+            delta = self._step2_L0 - self._ramp_L.value
+            if delta < self._step2_touch + math.radians(5.0):
+                # Before the flying wheel touches the tread the drive is
+                # pinned to a backward-drift damper so the rotation's
+                # reaction cannot scoot the base away from the riser.
+                out.update(relax=True, pin_odometry=True,
+                           limit_drive=True, pin_drive=True)
+            else:
+                # Past the touch the landed wheel is on the tread and the
+                # sweep pulls the robot up over it.  Pin the drive to a
+                # constant forward press: it walks the base onto the
+                # tread under the forward-pitching body, and an equality
+                # pin keeps the QP out of the loop (the locked-leg model
+                # misreads this stance and its solves start failing).
+                out.update(relax=True, pin_odometry=True, press_drive=True)
+            # Hand off once the landed wheel has become the grounded one
+            # - the measured leg angle flips to the negative branch when
+            # the lowest wheel switches.  The sweep must not run to the
+            # full 120 deg: with the cluster planted on the tread the
+            # relative sweep only pours into forward body pitch.
+            hand_off = (delta >= self._step2_touch + math.radians(25.0)
+                        and lam < -0.5)
+            timed_out = t - self._step2_t0 > self.step2_timeout
+            if hand_off or timed_out:
+                # Snap the references to the exact next 60 deg multiple:
+                # parity is preserved and the planner stays in 2WD.
+                self._ramp_L.set(self._step2_L0 - _2PI_3)
+                self._ramp_R.set(self._step2_R0 - _2PI_3)
+                # End with the hub a shade AHEAD of the contact: the
+                # residual lean falls onto the tread, not back off its
+                # edge (the landed wheel starts barely on it).
+                self._lam_ramp.start(t, -_PI_3, 0.1, self.T_step2_pull)
+                self._step2_reset = True
+                self.step2_phase = Step2Phase.PULL
+                self._step2_t0 = t
+        elif self.step2_phase == Step2Phase.PULL:
+            # The robot stands on the landed wheel, hub behind it and the
+            # body pitched forward.  Single-contact model with pinned
+            # position (chasing the reference here saturates the drive
+            # and spins the wheel), measured velocity fed through, and a
+            # soft forward bias on the drive reference.  The stance sits
+            # on the +-60 deg wrap boundary where the raw leg angle flaps
+            # between branches, so the explicit reference pins the branch
+            # (the controller unwraps the measurement onto it).
+            lam_ref, lam_rate = self._lam_ramp.update(t)
+            out.update(single=True, relax=True, pin_odometry=True,
+                       press_drive=True,
+                       lam_ref=lam_ref, lam_rate=lam_rate)
+            caught = (not self._lam_ramp.active
+                      and abs(theta) < math.radians(15.0))
+            timed_out = t - self._step2_t0 > self.step2_timeout
+            if caught or timed_out:
+                self._step2_reset = True
+                self.step2_phase = Step2Phase.SETTLE
+                self._step2_t0 = t
+        elif self.step2_phase == Step2Phase.SETTLE:
+            # Balance in place on the new wheel with the drive capped
+            # forward-only: it brakes backward drift toward the tread
+            # edge but cannot slam the wheel into a spin the way an
+            # unconstrained velocity correction does.
+            out.update(single=True, relax=True, limit_drive=True)
+            if t - self._step2_t0 >= self.T_step2_settle:
+                self._step2_reset = True
+                self.step2_phase = Step2Phase.NONE
+        self._last_t2 = t
+        out['freeze'] = self.step2_phase != Step2Phase.NONE
+        return out
+
     def update(self, t: float, theta: float, theta_dot: float,
                phi_L: float, phi_R: float,
                predicted_peak_theta: float = 0.0,
                lam: float = 0.0, lam_dot: float = 0.0,
                lam_pivot: float = -_PI_3, v_cmd: float = 0.0,
+               v_meas: float = 0.0,
                terrain_dist: float = float('inf'),
                terrain_height: float = 0.0) -> PlannerOutput:
         """
@@ -493,12 +742,14 @@ class TripletPlanner:
                               ignores that the wheels can catch the body.
         lam, lam_dot:         measured leg angle and rate (stair stepping).
         v_cmd:                operator velocity command (m/s).
+        v_meas:               measured forward base velocity (m/s).
         terrain_dist/height:  terrain probe reading (see RobotState).
         """
         if not self._initialised:
             self.initialise(phi_L, phi_R)
         elif (self.phase == FlipPhase.NORMAL
               and self.step_phase == StepPhase.NONE
+              and self.step2_phase == Step2Phase.NONE
               and not (self._ramp_L.active or self._ramp_R.active)):
             # The MPC may have rolled the triplets onto another wheel by
             # itself (e.g. after a hard push, or a stair step).  Once the
@@ -527,9 +778,13 @@ class TripletPlanner:
             falling_dir = 1.0 if theta > 0.0 else -1.0
 
         # --- Flip state machine (2WD only) ---
+        # The 2WD step owns the hub ramps mid-manoeuvre: a flip fired
+        # from ROTATE/PULL would restart a fresh 120 deg sweep from an
+        # oblique mid-stance.
+        step2_busy = self.step2_phase in (Step2Phase.ROTATE, Step2Phase.PULL)
         if self.phase == FlipPhase.NORMAL:
             if (self.enabled and two_wd_like and t >= self._cooldown_until
-                    and falling_dir != 0.0):
+                    and not step2_busy and falling_dir != 0.0):
                 self.phase = FlipPhase.ARMED
                 self._flip_dir = falling_dir
                 self._phase_t0 = t
@@ -540,15 +795,31 @@ class TripletPlanner:
                 self.phase = FlipPhase.NORMAL            # recovered
             elif (self.t_capture <= budget
                   or abs(theta) > 0.6 * self.theta_trigger):
-                # Falling forward (dcm > 0): the new wheel must land ahead,
-                # which is a NEGATIVE hub rotation (bottom wheel moves back,
-                # the front-upper wheel comes down in front).
-                d = -self._flip_dir * _2PI_3
-                L, R = self._ramp_L.value, self._ramp_R.value
-                self._ramp_L.start(t, L, L + d, self.T_flip)
-                self._ramp_R.start(t, R, R + d, self.T_flip)
-                self.phase = FlipPhase.FLIPPING
-                self._phase_t0 = t
+                riser2 = (self.step2_enabled
+                          and self.step2_min_h <= terrain_height
+                          <= self.step2_max_h
+                          and terrain_dist <= self.front_edge_2wd
+                          + 2.0 * self.step2_gap)
+                if self._flip_dir > 0.0 and riser2 \
+                        and self.step2_phase in (Step2Phase.NONE,
+                                                 Step2Phase.ARM):
+                    # Falling forward into a climbable riser (e.g. the
+                    # wheel slammed it on a fast approach): the correct
+                    # move is the 2WD step — a partial flip that lands ON
+                    # the tread — not the flat-ground 120 deg flip.
+                    self._step2_height = terrain_height
+                    self._start_rotation(t)
+                    self.phase = FlipPhase.NORMAL
+                else:
+                    # Falling forward (dcm > 0): the new wheel must land
+                    # ahead, which is a NEGATIVE hub rotation (bottom wheel
+                    # moves back, the front-upper wheel comes down in front).
+                    d = -self._flip_dir * _2PI_3
+                    L, R = self._ramp_L.value, self._ramp_R.value
+                    self._ramp_L.start(t, L, L + d, self.T_flip)
+                    self._ramp_R.start(t, R, R + d, self.T_flip)
+                    self.phase = FlipPhase.FLIPPING
+                    self._phase_t0 = t
         elif self.phase == FlipPhase.FLIPPING:
             if not (self._ramp_L.active or self._ramp_R.active):
                 self.phase = FlipPhase.SETTLING
@@ -561,12 +832,29 @@ class TripletPlanner:
 
         pL, vL = self._ramp_L.update(t)
         pR, vR = self._ramp_R.update(t)
-        transitioning = (self._ramp_L.active or self._ramp_R.active) \
-            and self.phase != FlipPhase.FLIPPING
-        flipping = self.phase == FlipPhase.FLIPPING
 
-        step = self._step_update(t, theta, theta_dot, lam, lam_dot, lam_pivot,
-                                 v_cmd, terrain_dist, terrain_height)
+        if self.step2_phase == Step2Phase.NONE:
+            step = self._step_update(t, theta, theta_dot, lam, lam_dot,
+                                     lam_pivot, v_cmd, terrain_dist,
+                                     terrain_height)
+        else:
+            self.hold_for_drop = False
+            # PULL drives with a live position target: keep it gentle.
+            self.v_cap = self.step_approach_speed
+            step = {}
+        step2 = self._step2_update(t, theta, theta_dot, lam, lam_dot, v_cmd,
+                                   v_meas, terrain_dist, terrain_height)
+        freeze = step.get('freeze', False) or step2.get('freeze', False)
+        step.update(step2)
+        step['freeze'] = freeze
+        if self._step2_reset:
+            reset_position = True
+            self._step2_reset = False
+
+        rotating2 = self.step2_phase == Step2Phase.ROTATE
+        transitioning = (self._ramp_L.active or self._ramp_R.active) \
+            and self.phase != FlipPhase.FLIPPING and not rotating2
+        flipping = self.phase == FlipPhase.FLIPPING or rotating2
         return PlannerOutput(
             phi_ref_L=pL, phi_ref_R=pR, phi_rate_L=vL, phi_rate_R=vR,
             transitioning=transitioning,
@@ -578,6 +866,7 @@ class TripletPlanner:
             dcm=self.dcm, dcm_margin=self.dcm_margin,
             t_capture=self.t_capture,
             step_phase=self.step_phase,
+            step2_phase=self.step2_phase,
             theta_ref=step.get('theta_ref'),
             lam_ref=step.get('lam_ref'),
             lam_rate=step.get('lam_rate', 0.0),
@@ -586,6 +875,8 @@ class TripletPlanner:
             keep_tipping=step.get('keep_tipping', False),
             limit_drive=step.get('limit_drive', False),
             pin_drive=step.get('pin_drive', False),
+            pin_odometry=step.get('pin_odometry', False),
+            press_drive=step.get('press_drive', False),
             hold_for_drop=self.hold_for_drop,
             v_cap=self.v_cap,
         )

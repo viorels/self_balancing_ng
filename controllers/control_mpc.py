@@ -124,6 +124,7 @@ class MPCBalanceController(BalanceControllerBase):
         self.step_lean_press = m.step_lean_press
         self.step_lean_damping = m.step_lean_damping
         self.step_lin_clip = m.step_lin_clip
+        self.step2_press = m.step2_press
         self.theta_soft_limit = m.theta_soft_limit
 
         # --- Model cache ---
@@ -261,6 +262,7 @@ class MPCBalanceController(BalanceControllerBase):
                 "t_capture":   float(min(out.t_capture, 9.9)),
                 "transition":  float(out.transitioning),
                 "step_phase":  float(out.step_phase),
+                "step2_phase": float(out.step2_phase),
                 "hold_drop":   float(out.hold_for_drop),
                 "planner_2wd": float(self.planner.mode == DriveMode.TWO_WD),
             })
@@ -405,6 +407,7 @@ class MPCBalanceController(BalanceControllerBase):
                                   lam=lam_raw, lam_dot=lam_dot_raw,
                                   lam_pivot=lam_pivot,
                                   v_cmd=self._velocity_command,
+                                  v_meas=forward_velocity,
                                   terrain_dist=t_dist, terrain_height=t_height)
         self._last_out = out
         mode = self._select_mode(a_L, a_R, out)
@@ -451,6 +454,13 @@ class MPCBalanceController(BalanceControllerBase):
             # the wheel odometry is meaningless: pin the position states.
             z0[0] = self.target_position
             z0[1] = 0.0
+        elif out.pin_odometry:
+            # 2WD step: the position reference cannot be trusted (wheel
+            # slip), but real base drift must still be braked - pin the
+            # position and feed the velocity through, clipped against
+            # slip spikes.
+            z0[0] = self.target_position
+            z0[1] = float(np.clip(forward_velocity, -1.0, 1.0))
 
         theta_ref = PITCH_SIGN * ref.pitch
         theta_rate_ref = PITCH_SIGN * ref.pitch_rate
@@ -501,6 +511,12 @@ class MPCBalanceController(BalanceControllerBase):
                 pin = min(self.step_lean_press,
                           max(0.0, -self.step_lean_damping * forward_velocity))
                 u_min[0] = u_max[0] = pin
+        if out.press_drive:
+            # 2WD step catch: bias the drive reference forward (bounds
+            # stay free) so the solution leans toward walking the base
+            # onto the tread instead of letting the leg pull's reaction
+            # roll the landed wheel back off its edge.
+            u_ref[0] = self.step2_press
         if out.force_single_contact:
             # Rolling over the pivot: moderate hub torque so a lagging leg
             # reference cannot yank the body.
