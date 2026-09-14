@@ -171,61 +171,24 @@ class MPCConfig:
     flip_min_fall_rate_deg_s: float = 15.0
     flip_kp: float = 25.0              # Nm/rad
     flip_kd: float = 0.8               # Nm·s/rad
-    # --- Stair step manoeuvre (4WD): lean over the blocked front wheel, then
-    #     roll the cluster so the upper wheel lands on the tread ---
+    # --- Stair steps: replay of the pre-computed trajectory for the riser
+    #     height (controllers/step_library.py, built by tools/optimize_step.py).
+    #     The manoeuvre itself (standoff, lean, timing, landing spot, torque
+    #     feed-forward) comes from the library; only the approach, the
+    #     touchdown sensing and the settle are parameters here ---
     step_enabled: bool = True
+    step_library: str = 'models/step_library.npz'
     step_min_height: float = 0.03      # m — smaller bumps are just driven over
-    step_max_height: float = 0.09      # m — taller risers are climbed in 2WD
-    step_trigger_gap: float = 0.04     # m — front wheel edge to riser distance
-    step_approach_speed: float = 0.2   # m/s — velocity cap when a riser is near
-    step_approach_distance: float = 0.45  # m — from the hub, where the cap applies
-    step_lean_margin: float = -0.05    # kg·m — CoG first-moment margin vs the pivot (negative: just behind)
-    step_roll_margin: float = 0.02     # kg·m — CoG margin ahead of the pivot while rolling
-    step_roll_lead: float = 0.5        # rad — leg reference lead past the top of the roll
-    step_theta_rate: float = 1.2       # rad/s — max rate of the pitch reference while rolling
-    step_theta_floor: float = 0.05     # rad — pitch reference floor while rolling
-    step_lean_time: float = 0.7        # s
-    step_lean_extra: float = 0.5       # s — extra wait for the body to reach the lean
-    step_rest_time: float = 0.25       # s — cluster and body at rest before a step starts
+    step_approach_speed: float = 0.2   # m/s — speed cap while a riser is in the probe range
+    step_brake_decel: float = 0.25     # m/s² — taper toward the standoff (probe range 0.42 m)
+    step_rest_time: float = 0.25       # s — at rest at the standoff before the sweep starts
+    step_settle_time: float = 0.5      # s — hold the landed stance before driving on
+    step_impact_rate: float = 1.5      # rad/s — leg-rate collapse over ~20 ms that marks the touchdown
+    step_touchdown_wait: float = 0.3   # s — past the planned touchdown, assume it happened
+    step_position_weight: float = 5.0  # x q_diag[0:2] while stepping: the landed wheel
+                                       #   sits a few cm from the edge and must not drift
     drop_hold: bool = True             # stop at a drop-off instead of driving over it
-    step_down_enabled: bool = True     # roll down a drop with the same manoeuvre
-    step_max_drop: float = 0.12        # m — largest drop the step-down attempts
-    step_roll_time: float = 0.7        # s for a full 120° roll (scaled by the actual sweep)
-    step_roll_timeout: float = 1.5     # s — give up on a roll after this
-    step_impact_rate: float = 1.5      # rad/s — leg-rate drop in one tick that marks the landing
-    step_land_margin: float = 0.09     # rad (~5°) past the geometric landing angle
-    step_settle_time: float = 0.4      # s
-    step_pitch_limit: float = 0.8      # rad — soft pitch limit while stepping
-    step_drive_limit: float = 0.6      # Nm — drive torque cap while stepping
-    step_press_torque: float = 0.0     # Nm — drive bias while rolling (0: pivot wheel rolls freely)
-    step_lean_press: float = 0.3       # Nm — max drive while leaning to climb, applied only
-                                       #      against backward drift of the base (the lean's
-                                       #      reaction pushes the pivot wheel off the riser)
-    step_lean_damping: float = 2.0     # Nm per m/s of backward base velocity
-    step_hub_limit: float = 5.0        # Nm — total hub torque cap while rolling
-    step_lin_clip: float = 1.35        # rad — linearisation clip while rolling
-    step_brake_decel: float = 0.25     # m/s² — approach speed taper toward any step
-                                       #        (probe range 0.42 m bounds the runway)
-    # --- 2WD step manoeuvre: partial flip onto the tread.  In 2WD the two
-    #     flying wheels sit 1.5*R above ground, so risers up to ~0.18 m are
-    #     reachable; rotate the hubs by 120° - asin(h / (sqrt(3) R)) and the
-    #     front flying wheel lands on the tread in a clean 2WD stance ---
-    step2_enabled: bool = True
-    step2_min_height: float = 0.07     # m — smaller risers: 4WD roll or hold
-    step2_max_height: float = 0.15     # m — ceiling is 1.5*R = 0.18; keep margin
-    step2_trigger_gap: float = 0.03    # m — riser distance from the wheel edge (r)
-    step2_lean: float = 0.25           # rad — forward lean banked before the sweep
-                                       #       (its reaction pitches the body back)
-    step2_lean_time: float = 0.35      # s
-    step2_rotate_time: float = 0.8     # s — much slower than the 0.25 s emergency
-                                       #     flip: less reaction torque on the body
-    step2_pull_time: float = 0.8       # s — leg pull over the landed wheel
-    step2_timeout: float = 1.2         # s — give up on a rotation after this
-    step2_settle_time: float = 0.5     # s
-    step2_press: float = 0.4           # Nm — forward drive-reference bias during
-                                       #      the catch (see press_drive)
-    step2_auto_transition: bool = True  # 4WD with a climbable riser ahead: go 2WD
-    step2_auto_distance: float = 0.7   # m — riser distance that triggers the shift
+    hold_margin: float = 0.03          # m — wheel edge to a drop / unclimbable riser when holding
 
 
 @dataclass

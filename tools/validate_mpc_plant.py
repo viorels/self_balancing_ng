@@ -120,10 +120,45 @@ def model_accel(plant, mode, lam0, theta0, u_d, u_t, dlam=0.0, dtheta=0.0):
     z[2] = theta0 + dtheta
     z[4] = lam0 + dlam
     zd = A @ z + B @ np.array([u_d, u_t]) + c
+    return _hub_accel(plant, mode, z, zd)
+
+
+def _hub_accel(plant, mode, z, zd):
+    """(hub_fwd_ddot, theta_ddot, lam_ddot) from a state derivative."""
     hub_ddot = zd[1]
-    if mode == ContactMode.SINGLE_CONTACT:
-        hub_ddot += plant.p.R * math.cos(lam0 + dlam) * zd[5]
+    if mode in (ContactMode.SINGLE_CONTACT, ContactMode.PIVOT):
+        # hub = wheel centre + R sin(lam): second derivative at this instant
+        hub_ddot += plant.p.R * (math.cos(z[4]) * zd[5]
+                                 - math.sin(z[4]) * z[5] ** 2)
     return np.array([hub_ddot, zd[3], zd[5]])
+
+
+def nonlinear_accel(plant, mode, z, u_d, u_t):
+    """Same from the full nonlinear dynamics (keeps Coriolis terms)."""
+    zd = plant.dynamics(mode, z, np.array([u_d, u_t]))
+    return _hub_accel(plant, mode, z, zd)
+
+
+def load_on_stairs(cfg, h, hub_x, hub_z, pitch=0.0, triplet=0.0):
+    """
+    Robot placed at (hub_x, hub_z) in front of / on a box staircase whose
+    first riser wall is at x = -0.5.  The tread is made long enough that
+    the next riser cannot touch the robot (the configured 0.20 m tread is
+    shorter than the 0.21 m wheel spacing).
+    """
+    cfg.terrain.terrain_type = 'box_stairs'
+    cfg.terrain.stair_step_height = [h, h]
+    cfg.terrain.stair_start_x = 0.5
+    cfg.terrain.stair_step_depth = 0.4
+    model, data, robot = load(cfg, pitch=pitch, triplet=triplet)
+    data.qpos[0] = hub_x
+    data.qpos[2] = hub_z
+    mujoco.mj_forward(model, data)
+    return model, data, robot
+
+
+def fmt3(v):
+    return f"hub''={v[0]:+7.3f} th''={v[1]:+7.3f} lam''={v[2]:+7.3f}"
 
 
 def main():
@@ -201,6 +236,101 @@ def main():
     print(f"  4WD  : {plant.unstable_rate(ContactMode.FOUR_WD):.2f} rad/s")
     print(f"  2WD  : {plant.unstable_rate(ContactMode.SINGLE_CONTACT):.2f} rad/s")
     print(f"  tipping torque (4WD): {plant.p.tipping_torque:.2f} Nm")
+
+    p = plant.p
+    riser_x = -0.5                     # riser wall of the "neg" staircase
+
+    print("\n=== 5. PIVOT: 2WD wheel jammed against a 0.10 m riser ===")
+    # The wall only blocks forward motion, so the wheel is held in the
+    # corner by a small forward drive press (as during a climb).  Each case
+    # is compared with the press-only baseline: the increments isolate the
+    # response to u_t and to the offsets from the press's own effects
+    # (the spinning wheel's friction against the wall lifts it a little,
+    # which the planar model does not represent).
+    press = 0.3
+    tests = [("press only", press, 0.0, 0.0, 0.0),
+             ("press + u_t = +0.5 Nm", press, 0.5, 0.0, 0.0),
+             ("press + u_t = -0.5 Nm", press, -0.5, 0.0, 0.0),
+             ("press, theta0 = +0.05", press, 0.0, 0.05, 0.0),
+             ("press, phi = +60deg+0.05", press, 0.0, 0.0, 0.05),
+             ("no press, u_t = -1.0 (wheel rolls back)", 0.0, -1.0, 0.0, 0.0)]
+    base_sim = base_mod = None
+    for label, u_d, u_t, th0, dphi in tests:
+        lam = leg_angle(th0, phi0 + dphi)
+        # Grounded wheel centre one radius behind the wall (touching it);
+        # the hub is R sin(lam) ahead of it (forward = -x).
+        hub_x = riser_x + p.r + 0.0003 - p.R * math.sin(lam)
+        model, data, robot = load_on_stairs(
+            cfg, 0.10, hub_x, p.r + p.R * math.cos(lam) + 0.001,
+            pitch=PITCH_SIGN * th0, triplet=phi0 + dphi)
+        settle(model, data, robot)
+        sim = measure(model, data, robot, u_d, u_t)
+        z = np.zeros(6)
+        z[2], z[4] = th0, lam
+        mod = nonlinear_accel(plant, ContactMode.PIVOT, z, u_d, u_t)
+        free = nonlinear_accel(plant, ContactMode.SINGLE_CONTACT, z, u_d, u_t)
+        print(f"  {label:40s} sim:   {fmt3(sim)}")
+        print(f"  {'':40s} PIVOT: {fmt3(mod)}   free: {fmt3(free)}")
+        if base_sim is None:
+            base_sim, base_mod = sim, mod
+        elif u_d == press:
+            print(f"  {'  increment over press only':40s} sim:   "
+                  f"{fmt3(sim - base_sim)}")
+            print(f"  {'':40s} PIVOT: {fmt3(mod - base_mod)}")
+
+    print("\n=== 6. OBLIQUE: 4WD stance across a riser (rear wheel in the corner) ===")
+    for h in (0.05, 0.10):
+        beta = p.stance_angle(h)
+        d_rear, d_front = p.support_arms(beta)
+        lo, hi, kappa = p.tipping_bounds(ContactMode.OBLIQUE, beta)
+        print(f"  h = {h:.2f} m: beta = {math.degrees(beta):.1f} deg, arms rear "
+              f"{d_rear:.3f} / front {d_front:.3f} m, tipping bounds "
+              f"[{lo:+.2f}, {hi:+.2f}] Nm")
+        # Rear wheel centre one radius behind the wall, on the lower floor.
+        rear_x = riser_x + p.r + 0.0005
+        hub_x = rear_x - d_rear
+        hub_z = p.r + p.d_4wd * math.sin(beta) + p.z_w4 * math.cos(beta) + 0.001
+        tests = [("u_t = +0.5 Nm", 0.0, 0.5, 0.0),
+                 ("u_t = -0.5 Nm", 0.0, -0.5, 0.0),
+                 ("u_d = +0.5 Nm", 0.5, 0.0, 0.0),
+                 ("theta0 = +0.05, no input", 0.0, 0.0, 0.05),
+                 (f"u_t = {hi + 1.0:+.1f} Nm (past the bound)", 0.0, hi + 1.0, 0.0)]
+        for label, u_d, u_t, th0 in tests:
+            # Cluster tilted front-up by beta in the world: the absolute
+            # cluster rotation is phi - theta, so the hub joint is beta + theta.
+            model, data, robot = load_on_stairs(
+                cfg, h, hub_x, hub_z, pitch=PITCH_SIGN * th0,
+                triplet=beta + th0)
+            settle(model, data, robot)
+            sim = measure(model, data, robot, u_d, u_t)
+            z = np.zeros(6)
+            z[2] = th0
+            mod = nonlinear_accel(plant, ContactMode.OBLIQUE, z, u_d, u_t)
+            print(f"    {label:34s} sim: {fmt3(sim)} | model: th''={mod[1]:+7.3f}")
+
+    print("\n=== 7. Coriolis: 2WD leg rolling at 2 rad/s (flat ground) ===")
+    for lam_dot in (2.0, -2.0):
+        model, data, robot = load(cfg, pitch=0.0, triplet=phi0)
+        data.qpos[2] = p.r + p.R + 0.001
+        settle(model, data, robot)
+        # lam_dot = theta_dot - phi_dot; keep the grounded wheel from
+        # slipping: its absolute spin (hub + wheel joint) stays zero.
+        for jnt in (robot.l_triplet_jnt, robot.r_triplet_jnt):
+            data.qvel[robot._qvel_addr[jnt]] = -lam_dot
+        for jnt in robot.l_wheel_jnts + robot.r_wheel_jnts:
+            data.qvel[robot._qvel_addr[jnt]] = lam_dot
+        mujoco.mj_forward(model, data)
+        sim = measure(model, data, robot, 0.0, 0.0)
+        z = np.zeros(6)
+        z[4] = leg_angle(0.0, phi0)
+        z[5] = lam_dot
+        z[1] = p.R * math.cos(z[4]) * lam_dot * 0.0   # wheel centre at rest
+        nl = nonlinear_accel(plant, ContactMode.SINGLE_CONTACT, z, 0.0, 0.0)
+        A, B, c = plant.linearize(ContactMode.SINGLE_CONTACT, z[4], 0.0)
+        lin = _hub_accel(plant, ContactMode.SINGLE_CONTACT, z, A @ z + c)
+        print(f"  lam_dot = {lam_dot:+.1f}: sim {fmt3(sim)}")
+        print(f"  {'':14s} nonlinear {fmt3(nl)}")
+        print(f"  {'':14s} rest-linearised {fmt3(lin)}")
 
 
 if __name__ == '__main__':

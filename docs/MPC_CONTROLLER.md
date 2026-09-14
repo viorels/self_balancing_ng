@@ -3,19 +3,25 @@
 Implementation of `docs/plans/DYNAMIC_CONTROLLER_RECOMMENDATION.md`: a
 mode-scheduled, constrained, two-input model predictive controller that
 balances the tribot in 4WD and 2WD, drives it, executes 4WD/2WD
-transitions and carries an emergency-flip reflex. It is the default
-controller (`config.sim.controller = 'mpc'`).
+transitions, carries an emergency-flip reflex and climbs stairs by
+tracking pre-computed step trajectories. It is the default controller
+(`config.sim.controller = 'mpc'`). The stair redesign is described in
+`docs/plans/MPC_STAIR_REDESIGN.md`.
 
 ## Files
 
 | File | Role |
 |------|------|
 | `controllers/control_mpc.py` | `MPCBalanceController`: state assembly, model scheduling, QP call, yaw PI, hub torque split, safety cut-off |
-| `controllers/mpc_plant.py` | Planar Lagrangian model of the robot, linearisation, discretisation, hub-angle geometry helpers |
-| `controllers/mpc_qp.py` | Sparse QP with a fixed sparsity pattern, solved by OSQP with warm start |
-| `controllers/triplet_planner.py` | Event layer: per-side hub references, asymmetric mode transitions, flip state machine |
-| `tools/validate_mpc_plant.py` | Compares model accelerations and sign conventions against MuJoCo |
-| `tools/run_headless.py` | Scripted scenarios without the viewer (flat ground and stairs); `--seed` for reproducible noise; exit code 1 if the robot falls |
+| `controllers/mpc_plant.py` | Planar Lagrangian model of the robot in four contact modes, nonlinear dynamics, linearisation (closed form at rest, numerical anywhere), discretisation, hub-angle geometry helpers |
+| `controllers/mpc_qp.py` | Sparse QP with a fixed sparsity pattern and a per-stage (time-varying) model, solved by OSQP with warm start |
+| `controllers/triplet_planner.py` | Event layer: per-side hub references, asymmetric mode transitions, flip state machine, stair-step executor |
+| `controllers/step_library.py` | Stair-step trajectory library: geometry, touchdown impact, direct-collocation optimiser, storage |
+| `tools/optimize_step.py` | Builds `models/step_library.npz` for a range of riser heights (offline, minutes) |
+| `tools/inspect_step.py` | Prints a library trajectory and its constraint residuals |
+| `tools/validate_mpc_plant.py` | Compares model accelerations and sign conventions against MuJoCo, on flat ground, against a riser and across one |
+| `tools/stance_clearance.py` | Maps where the triplet plate hits a stair edge in a two-contact stance |
+| `tools/run_headless.py` | Scripted scenarios without the viewer; `--heights`/`--seeds` sweep the staircase; exit code 1 unless every run climbs |
 | `robot.py` (`_probe_terrain`) | Forward-looking terrain probe (ToF model): ground height change ahead of the hub, from ray casts against terrain geoms (group 3) |
 
 ## Plant model
@@ -23,49 +29,58 @@ controller (`config.sim.controller = 'mpc'`).
 State `z = [s, ṡ, θ, θ̇, λ, λ̇]`, inputs `u = [u_d, u_t]` (total drive
 torque, total hub torque, both sides summed).
 
-- `s` forward position of the grounded wheel centre (odometry).
+- `s` forward position of the contact wheel centre (odometry).
 - `θ` body pitch, **forward lean positive**. The simulator's measured
   pitch is backward-positive (rotation about body +Y with forward = body
   −X), so `θ = −pitch`. This was checked numerically, not assumed.
-- `λ` leg angle: direction from the grounded wheel centre to the hub
+- `λ` leg angle: direction from the contact wheel centre to the hub
   axis, hub-forward positive. It is derived from the encoders by
   `α = wrap120(φ − θ + 60°)`, `λ = −α`, where `wrap120` folds the angle
-  into ±60° (the triplet's 120° symmetry). A hub joint at an odd multiple
-  of 60° gives `α ≈ 0` (one wheel down, 2WD); an even multiple gives
-  `α = ±60°` (two wheels tied, 4WD).
+  into ±60° (the triplet's 120° symmetry). During a stair step the
+  executor tracks the contact wheel explicitly instead, so `λ` runs
+  continuously through the 120° roll.
 
-Two contact modes share the state layout:
+One Lagrangian in `q = (s, λ, θ)` (mass matrix from point-mass
+Jacobians, gravity from the potential, Coriolis terms from the
+Christoffel symbols) serves four contact modes, which differ only in
+which coordinates are free:
 
-- **Single contact** (2WD and any intermediate hub angle): double inverted
-  pendulum on a rolling wheel. Link 1 is the leg (length R = 0.12 m,
-  carries the hubs and the two free wheels), link 2 is the body. The
-  belt-coupled wheel spin adds an equivalent mass of 6·I_w/r² ≈ 0.12 kg.
-  The drive torque acts between wheel and body (the hub is transparent to
-  it), the hub torque acts on the hub joint `φ = θ − λ + const`.
-- **4WD** (leg locked): cart-pendulum about the hub axis. The hub torque
-  is a direct body torque. The unilateral ground contacts add the tipping
-  constraint `|u_t + (z_w/r) u_d| ≤ m g d` (3.46 Nm), applied with a
-  safety factor.
+| Mode | Free | Situation |
+|------|------|-----------|
+| `SINGLE_CONTACT` | s, λ, θ | 2WD and any intermediate hub angle: double inverted pendulum on a rolling wheel |
+| `FOUR_WD` | s, θ | two wheels per side on level ground, leg locked; tipping constraint `\|u_t + (z_w/r) u_d\| ≤ m g d` (3.46 Nm) |
+| `PIVOT` | λ, θ | one wheel per side jammed against a riser: fixed axle, the drive torque only reacts on the body |
+| `OBLIQUE` | s, θ | two wheels per side on treads of different height, rolling, leg locked at the stance angle; asymmetric tipping bounds from the support arms |
 
-The mass matrix comes from point-mass Jacobians, gravity from the
-potential, and the model is linearised numerically at the current
-`(λ, θ)` each time the operating point moves by more than 3°. Divergence
-rates: 7.9 rad/s in 4WD, 16.9 rad/s for the 2WD leg mode (the light leg
-falls fast and is what the hub motor spends most of its effort on).
+`PlanarPlant.dynamics` is the nonlinear model, `linearize_at` its
+numerical Jacobian at any state and input, `lock_torque` the generalised
+torque holding the leg in a two-contact mode (divided by the wheel
+spacing it is the other wheel's normal force). The closed-form
+linearisations of the flat modes are kept; they agree with the numerical
+one at the upright equilibrium to 1e-9 and differ away from it by the
+neglected derivative of the mass-matrix inverse, which the old controller
+had been missing throughout every lean.
 
-Validation against MuJoCo (`tools/validate_mpc_plant.py`), instantaneous
-accelerations for unit inputs and small displacements, agree to within a
-few percent in 4WD and within roughly 10% in 2WD.
+Validation against MuJoCo (`tools/validate_mpc_plant.py`): instantaneous
+accelerations for unit inputs and small displacements agree to within a
+few percent in 4WD and within roughly 10% in 2WD; the `PIVOT` response to
+hub torque against a 0.10 m riser agrees within 5%; the Coriolis terms
+at a 2 rad/s leg roll are visible in the sim and absent from the
+rest-linearised model.
 
 ## QP
 
 Horizon N = 20 steps of 20 ms (0.4 s), re-solved every control tick
 (200 Hz). Cost: weighted state error to a per-stage reference, input
-error to the model's equilibrium input, an input-rate penalty, a DARE
-terminal cost on the controllable states, and a soft pitch limit (±20°)
-with linear plus quadratic slack. Hard bounds on both inputs with margin
-reserved for the yaw loop and the leg PD. OSQP solves in 0.3 to 0.7 ms
-typically, with rare spikes to a few milliseconds under extreme pushes.
+error to a per-stage input reference, an input-rate penalty, a DARE
+terminal cost on the controllable states, and a soft pitch limit with
+linear plus quadratic slack. Hard bounds on both inputs with margin
+reserved for the yaw loop and the leg PD. The model `(A_k, B_k, c_k)`,
+the input bounds and the two-contact moment constraint
+`tip_lo,k ≤ u_t,k + κ_k u_d,k ≤ tip_hi,k` may all vary per stage; on flat
+ground they are constant, during a step they come from the library.
+OSQP solves in 0.3 to 0.7 ms on flat ground and up to about 4 ms with a
+time-varying model.
 
 ## Event layer
 
@@ -78,8 +93,8 @@ typically, with rare spikes to a few milliseconds under extreme pushes.
   pitch) exceeds `flip_theta_trigger` while falling in that direction, and
   fired when the DCM time-to-crash drops under the flip budget. Both hubs
   then rotate 120° toward the fall on a 0.25 s profile under a stiff PD
-  while the MPC keeps balancing with the drive only. Position reference is
-  frozen during the flip and re-latched on landing.
+  while the MPC keeps balancing with the drive only. Disabled while a
+  step is being executed.
 - **Re-latch**: if the MPC rolls the triplets onto another wheel by itself
   (it does this under hard pushes), the planner re-snaps its references and
   mode once the hubs rest near a new 60° multiple.
@@ -87,84 +102,97 @@ typically, with rare spikes to a few milliseconds under extreme pushes.
 ## Stairs
 
 A 5 cm riser is 86% of the wheel radius, so no drive torque rolls a wheel
-up it; the cluster has to step. The planner runs a step manoeuvre in 4WD
-whenever the terrain probe reports a climbable riser just in front of the
-front wheel while driving forward:
+up it; the cluster has to step. Every riser is climbed the same way, in
+2WD, by replaying the library trajectory for its height:
 
-1. **Approach**: the velocity command is capped (`step_approach_speed`)
-   within `step_approach_distance` of a riser so the wheel meets it gently.
-   The manoeuvre only starts once cluster and body have been at rest for
-   `step_rest_time`: after a landing the cluster can still be rocking onto
-   its stance, and a lean begun in that jolt lags its ramp.
-2. **Lean**: the pitch reference ramps to the lean that puts the composite
-   CoG just behind the front axle (`lean_for_pivot`, margin
-   `step_lean_margin`). The lean is computed from the measured leg angle to
-   the front wheel, which is 60° behind vertical on level ground and about
-   74° in the oblique stance on a step. The lean itself is gravity: the
-   hub torque only brakes the fall onto the ramp. The drive is pinned to a
-   damper on backward base motion (`step_lean_press`,
-   `step_lean_damping`): zero while the base is still, up to 0.3 Nm when
-   the lean's reaction pushes the base back. Left free, the base rolls
-   back 10 to 15 cm during the lean and the roll starts short of the
-   riser; a constant press instead drives the base into the riser at the
-   end of the lean and the jolt throws the body past its lean. The 4WD
-   tipping constraint and the pitch soft limit are relaxed. The roll
-   starts when the body has reached its lean (within 4°), when the
-   cluster is already moving, or after `step_lean_extra` at the latest.
-3. **Roll**: the MPC switches to the single-contact model with the front
-   wheel as pivot and a leg reference that sweeps forward. Past the top the
-   reference is kept a fixed lead ahead of the measurement, and the pitch
-   reference follows the leg geometry with a rate limit, so the MPC never
-   brakes the leg or arrests the body with hub torque before the wheel is
-   down (either torque rolls the cluster back off the tread). Odometry is
-   pinned while the pivot wheel is blocked. The drive stays available
-   (forward only): against a riser it acts on the body through the blocked
-   wheel, and pinning it makes the MPC reverse the roll with hub torque.
-4. **Landing**: detected from the hub encoders, whose rate collapses within
-   about 20 ms when the upper wheel hits the tread, with the geometric
-   landing angle and a stall detector as fallbacks. The MPC returns to the
-   locked-leg model and settles the body upright in the new, oblique,
-   two-contact stance. The tipping limit is kept during the settle: a
-   large hub torque there rolls the cluster over the front wheel again
-   (and off the next edge) instead of pitching the body.
+1. **Sweep**: standing on wheel W0 a standoff behind the riser, the
+   cluster rotates forward (the body leans a few degrees with it) until
+   the next wheel W1 touches the upper tread.
+2. **Touchdown** into the two-contact stance: W0 on the floor, W1 on the
+   tread, leg locked. The impact is inelastic in generalised coordinates
+   (W1 sticking and the belt-coupled spin both reduce to `λ̇ = 0`).
+3. **Roll-in**: both wheels roll and the body leans forward until the
+   rear wheel's normal force reaches zero. This phase is what makes the
+   step work: right after touchdown W0 still carries two thirds of the
+   weight, and pulling on the hub before W0 has unloaded only spins W1.
+4. **Pull**: on W1 alone, the hub torque swings the leg up and over the
+   landed wheel, ending at rest in the 2WD stance on the tread. The hub
+   references are shifted by −120° so parity is kept.
 
-Leg angles from the two hub encoders are combined with care around the
-120° wrap. The pivot angle used by the step machine wraps at 0 (pivot
-wheel straight under the hub), which the cluster crosses mid-roll with the
-two encoders a hair apart; a plain average of one side at 0.1° and the
-other at 119.9° reads 60 and put the planner's leg tracker on the wrong
-branch, which stalled the roll at about 22° in roughly one run in ten.
-It is therefore a circular mean. The raw leg angle for the MPC is the
-plain average during an asymmetric transition, where the sides are
-legitimately far apart, and the circular mean otherwise when the sides
-straddle the ±60° boundary (the hubs drift a few degrees apart mid-roll).
+What is stair specific is geometry, and all of it is computed, not tuned:
 
-Descending starts the same way with a negative step height
-(`step_down_enabled`). The cluster rolls over the wheel on the top tread
-while the forward-only drive moves the base out over the edge; when the
-front wheel drops, the landing detector fires, the locked-leg model takes
-over and the cluster settles back onto its previous tie on the lower
-ground. So a full traverse of the configured staircase reads two 120°
-rolls on the hub encoders, not three. Drops deeper than `step_max_drop`,
-and any obstacle in 2WD or mid-transition, make the planner hold position
-in front of it instead. Driving off the drop without a manoeuvre is not
-an option: in the oblique stance at the top the rear wheel is pressed
-against the riser and belt-coupled to the front one, so the robot stalls.
+- the leg angle at which W1 touches a tread `h` above W0's ground,
+  `R (cos λ + cos(λ + 60°)) = h`: 46° at 0.05 m, 31° at 0.10 m, 4° at
+  0.17 m (the 1.5 R = 0.18 m ceiling);
+- where W1 may land: the triplet plate between W0 and the hub passes
+  the riser corner, so the landing wheel must be within about 13 cm of
+  the edge at 0.07 m, 8 cm at 0.10 m, 5 cm at 0.13 m and 2 cm at 0.17 m
+  (`tools/stance_clearance.py`, from the MJCF collision mesh). The
+  optimiser checks the plate's convex outline against the step at every
+  node, plus the free wheels, the floor, and W0 behind the wall;
+- the rear wheel's normal force during the roll-in (`lock_torque`) and
+  the friction cone at the contact;
+- the torque bounds, a soft-landing limit on W1's vertical speed and a
+  landing band that keeps W1 at least 3 cm onto the tread.
 
-Headless results on the configured two-step staircase (5 cm risers, 20 cm
-treads, 10 cm drop at the far end), sensor noise on, 14 s runs, seeded
-noise (`--seed`) so every run is reproducible:
+`tools/optimize_step.py` solves a direct-collocation problem per height
+(three phases, trapezoidal defects on the nonlinear model, block-wise
+finite-difference Jacobians, Gauss-Newton penalty continuation) and stores
+the node states, feed-forward inputs, per-node continuous linearisations
+and the linearised impact map. Heights with no feasible solution are
+stored as infeasible and the planner holds in front of them.
 
-| Case | Outcome |
-|------|---------|
-| 4WD, 0.2 / 0.4 / 1.0 m/s, seeds 0 to 19 | climbs both steps, drops off the far edge, drives on; 32 of 32 runs, peak pitch 32° (the deliberate lean) |
-| 4WD, step-down off (`step_down_enabled=False`) | climbs both steps and holds at the top edge; 3 of 3 |
-| 2WD into the riser | stops in front of it |
+Online, the executor (`StepExecutor`):
 
-1.0 m/s is the gamepad's full-stick command. On the real robot the terrain
-probe corresponds to the forward-looking ToF sensor in the hardware list.
-To watch a traverse in the viewer: `python tribot_sim.py --drive 0.4
---drive-for 12` (R replays it; the scripted drive overrides the gamepad).
+- parks the contact wheel at the trajectory's standoff with the position
+  loop, the wall located in the odometry frame from the probe and
+  filtered (the probe's range is quantised to 1 cm);
+- starts the replay once the robot has been at rest there for
+  `step_rest_time`, in steady 2WD (from 4WD it requests the transition on
+  the approach);
+- hands the MPC, every tick, the horizon's state and input references,
+  the per-stage discrete model (the touchdown stage is the impact map),
+  the two-contact moment bounds on roll-in stages, and the leg angle to
+  the contact wheel;
+- detects the touchdown from the encoders (leg angle reaching the
+  geometric touchdown angle, or the leg-rate collapse) and re-times the
+  replay on it, locating the landed wheel from W0's odometry and the
+  measured reach so a short landing makes the MPC drive the wheel in;
+- holds the landed stance for `step_settle_time` and releases.
+
+Headless results (`tools/run_headless.py --heights ... --seeds ...`,
+sensor noise on, 0.3 m/s command, two risers of the given height, a run
+passes only if both are climbed and the robot stays up for 14 s):
+
+| Riser (m) | 2WD start, seeds 0-4 | 4WD start, seeds 0-2 |
+|-----------|----------------------|----------------------|
+| 0.05 | 5/5 | 3/3 |
+| 0.07 | 5/5 | |
+| 0.08 | | 3/3 |
+| 0.09 | 5/5 | |
+| 0.10 | 5/5 (2 seeds) | 3/3 |
+| 0.11 | 5/5 | 3/3 |
+| 0.12 | 2/2 | |
+| 0.13 | 5/5 | |
+| 0.14 | 2/2 | 2/3 |
+| 0.15 | 0/5 | |
+| 0.16 | 0/5 | |
+| 0.17 | 0/5 | 0/3 |
+
+The feasibility edge is the plate, not the controller: from 0.15 m up
+the library can only land the wheel about 3 cm onto the tread (2 cm at
+0.17 m, with the inset relaxed), the sweep positions the robot to within
+1 to 2 cm, and the pull's reaction on a wheel that far out slides it off
+the edge. Reaching 0.17 m needs the triplet plate's edge between two
+wheels brought about 2 cm closer to the wheel-centre chord (it sits 7.1
+cm from the hub, the chord 6.0 cm), or a larger wheel spacing; the
+library then extends without any controller change.
+
+Drops are held in front of (`drop_hold`); descending is not implemented
+in this version (the previous 4WD roll-down was removed with the 4WD
+step). Note also that the wheel spacing (0.208 m) is longer than the
+configured 0.20 m tread: the robot never stands level on a tread, and
+after a step the next riser is already within a standoff.
 
 ## Sign conventions for outputs
 
@@ -172,48 +200,38 @@ Positive drive torque drives forward; positive hub torque increases the
 hub joint angle (bottom wheel moves forward). Yaw follows the existing
 convention: `left = u_d/2 − corr`, `right = u_d/2 + corr`.
 
-## Results (headless, sensor noise on, 8 s runs)
+## Results (headless, sensor noise on, 6 s runs, flat ground)
 
 | Scenario | Outcome |
 |----------|---------|
-| Balance 4WD / 2WD | peak pitch 1.7° (initial offset), no saturation |
+| Balance 4WD / 2WD | peak pitch 1.8° (initial offset), no saturation |
 | Drive 0.5 m/s + yaw 1 rad/s, 4WD / 2WD | tracks, yaw rate reaches setpoint |
-| 4WD → 2WD → drive → 4WD | peak pitch 3.7°, ends at hub angle 0 |
+| 4WD → 2WD → drive → 4WD | peak pitch 3.9°, ends at hub angle 0 |
 | Pushes 1.5 to 2.5 N·s (4WD), 0.8 to 1.5 N·s (2WD) | peak pitch ≤ 6° |
-| Forward push in 2WD, flip disabled | recovers up to 14 N·s (LQR baseline fails at 8 N·s); beyond 8 N·s it settles into a 4WD stance by rolling the leg |
-| Same with flip enabled | flip fires only above the trigger; it did not rescue a 15 N·s hit |
-
-The explicit flip is therefore a last-resort reflex; on flat ground the
-MPC's use of the leg covers every push tested before the flip becomes
-relevant. Stairs are handled by the planned step manoeuvre described
-below, not by the flip.
+| Forward push 3 N·s in 2WD with the flip enabled | recovers without a flip |
 
 ## Not implemented from the plan
 
 - The EKF for pitch and velocity: the sim's IMU complementary filter and
-  wheel odometry are used directly. Wheel odometry was corrected to use the
-  absolute wheel spin (encoder + hub rate + pitch rate), which matters
-  during transitions and flips.
-- Slope handling. Stairs with risers up to `step_max_height` (9 cm) and
-  drops up to `step_max_drop` (12 cm) are handled; taller obstacles stop
-  the robot.
+  wheel odometry are used directly.
+- Slope handling and descending stairs.
 - Code generation for an embedded target; the OSQP problem is the
-  reference formulation to port.
+  reference formulation to port. The time-varying model during a step
+  costs a KKT refactorisation per tick (about 3 to 4 ms in Python).
 
 ## Tuning knobs (`config.py`, `MPCConfig`)
 
 `q_diag`, `r_diag`, `rd_diag` set the actuator allocation; raising the
 leg weight makes the hub hold the leg stiffer, raising `r_diag[1]` pushes
 pitch correction onto the wheels. `theta_soft_limit` bounds the lean the
-MPC will plan. `tipping_safety` limits hub torque in 4WD.
+MPC will plan on flat ground. `tipping_safety` limits hub torque in 4WD.
 `transition_time`, `flip_time`, `flip_theta_trigger` shape the event layer.
 
-Stair knobs: `step_lean_press`, `step_lean_damping` (base damper during
-the lean), `step_rest_time`, `step_lean_extra` (when a step may start and
-when the roll may begin), `step_roll_lead`, `step_theta_rate`,
-`step_impact_rate` (roll and landing), `step_max_height`, `step_max_drop`.
-
-Note on solver failures: a stair traversal logs roughly 10 to 20 QP
-failures (out of ~2800 solves) during the rolls, where the linearisation
-point moves quickly. Each one is covered by the previous plan shifted one
-step, and none coincided with a fall in the runs above.
+Stair parameters are the approach and sensing only: `step_library`
+(path), `step_min_height` (smaller bumps are driven over),
+`step_approach_speed` and `step_brake_decel` (parking profile),
+`step_rest_time`, `step_settle_time`, `step_impact_rate` and
+`step_touchdown_wait` (touchdown sensing), `drop_hold`. The manoeuvre
+itself (standoff, lean, timing, landing spot, feed-forward torques)
+comes from the library; to change it, change the physical limits in
+`StepLimits` or the cost weights of `tools/optimize_step.py` and rebuild.

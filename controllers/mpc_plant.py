@@ -74,8 +74,40 @@ _2PI_3 = 2.0 * math.pi / 3.0
 
 
 class ContactMode(Enum):
-    SINGLE_CONTACT = 'single'
-    FOUR_WD = '4wd'
+    """
+    Contact situations of the planar model.  All share the generalised
+    coordinates q = (s, lam, theta); the mode fixes which of them are free.
+    """
+    SINGLE_CONTACT = 'single'   # one wheel per side rolling: s, lam, theta free
+    FOUR_WD = '4wd'             # two wheels per side on level ground, rolling:
+                                #   s, theta free, leg locked (lam = 0)
+    PIVOT = 'pivot'             # one wheel per side jammed at a riser (axle
+                                #   fixed): lam, theta free, s frozen
+    OBLIQUE = 'oblique'         # two wheels per side on treads of different
+                                #   height, both rolling: s, theta free, leg
+                                #   locked at the stance angle (lam frozen)
+
+
+# Index of each generalised coordinate's position in the state vector z.
+_Q_POS = (0, 4, 2)      # s -> z[0], lam -> z[4], theta -> z[2]
+_Q_VEL = (1, 5, 3)
+
+
+def free_coords(mode: ContactMode):
+    """Indices into q = (s, lam, theta) that are free in `mode`."""
+    if mode == ContactMode.SINGLE_CONTACT:
+        return [0, 1, 2]
+    if mode == ContactMode.PIVOT:
+        return [1, 2]
+    return [0, 2]                                # FOUR_WD, OBLIQUE
+
+
+def controllable_states(mode: ContactMode):
+    """State indices (into z) that the mode's dynamics can move."""
+    idx = []
+    for i in free_coords(mode):
+        idx += [_Q_POS[i], _Q_VEL[i]]
+    return sorted(idx)
 
 
 def wrap120(angle: float) -> float:
@@ -159,6 +191,50 @@ class PlantParams:
     def tipping_torque(self) -> float:
         """Max hub moment the two 4WD ground contacts can react (Nm)."""
         return self.m_total * self.g * self.d_4wd
+
+    @property
+    def wheel_spacing(self) -> float:
+        """Distance between the two grounded wheel centres in 4WD (m)."""
+        return 2.0 * self.d_4wd
+
+    def stance_angle(self, dh: float) -> float:
+        """
+        Tilt of the two-contact stance (rad, front wheel up positive) when
+        the two grounded wheels stand on treads `dh` apart in height.
+        """
+        s = max(-1.0, min(1.0, dh / self.wheel_spacing))
+        return math.asin(s)
+
+    def support_arms(self, beta: float):
+        """
+        Horizontal distance from the hub axis to the rear and to the front
+        grounded wheel centre (m) in a two-contact stance tilted by `beta`.
+        On level ground both equal d_4wd; tilting the cluster front-up
+        swings the rear wheel under the hub (its arm shrinks) and the front
+        wheel away from it.
+        """
+        cb, sb = math.cos(beta), math.sin(beta)
+        d_rear = self.d_4wd * cb - self.z_w4 * sb
+        d_front = self.d_4wd * cb + self.z_w4 * sb
+        return d_rear, d_front
+
+    def tipping_bounds(self, mode: ContactMode, beta: float = 0.0):
+        """
+        Bounds (lo, hi) on the cluster moment  u_t + kappa u_d  that the
+        unilateral contacts of a two-contact stance can react, and kappa.
+        Positive u_t rotates the cluster bottom-forward, which unloads the
+        FRONT wheel, so the upper bound is set by the arm to the REAR
+        contact.  Single-contact modes have no such limit.
+        """
+        kappa = self.z_w4 / self.r
+        if mode == ContactMode.FOUR_WD:
+            t = self.tipping_torque
+            return -t, t, kappa
+        if mode == ContactMode.OBLIQUE:
+            d_rear, d_front = self.support_arms(beta)
+            w = self.m_total * self.g
+            return -w * d_front, w * d_rear, kappa
+        return -math.inf, math.inf, 0.0
 
 
 class PlanarPlant:
@@ -354,13 +430,152 @@ class PlanarPlant:
         return A, B, c
 
     # ------------------------------------------------------------------
+    # General nonlinear dynamics, all modes
+    # ------------------------------------------------------------------
+
+    def _coriolis(self, q: np.ndarray, qd: np.ndarray, h: float = 1e-5):
+        """
+        Coriolis / centrifugal matrix C(q, qd) for q = (s, lam, theta) from
+        the Christoffel symbols of the mass matrix (central differences;
+        M does not depend on s).
+        """
+        dM = np.zeros((3, 3, 3))
+        for k in (1, 2):
+            qp, qm = q.copy(), q.copy()
+            qp[k] += h
+            qm[k] -= h
+            dM[:, :, k] = (self.mass_matrix_single(qp[1], qp[2])
+                           - self.mass_matrix_single(qm[1], qm[2])) / (2.0 * h)
+        C = np.zeros((3, 3))
+        for i in range(3):
+            for j in range(3):
+                C[i, j] = 0.5 * sum(
+                    (dM[i, j, k] + dM[i, k, j] - dM[j, k, i]) * qd[k]
+                    for k in range(3))
+        return C
+
+    def dynamics(self, mode: ContactMode, z: np.ndarray, u: np.ndarray):
+        """
+        z_dot = f(z, u) for the full 6-state layout in the given contact
+        mode.  Coordinates frozen by the mode keep zero velocity and
+        acceleration; the free ones follow the Lagrangian
+
+            M(q) q_dd + C(q, q_d) q_d + D q_d + dV/dq = B u
+
+        restricted to the free set.  In FOUR_WD and OBLIQUE the leg is
+        locked (lam frozen at whatever z carries, nominally 0); in PIVOT
+        and OBLIQUE the grounded wheel's axle is fixed, so the drive
+        torque only reacts on the body.
+        """
+        p = self.p
+        q = np.array([z[0], z[4], z[2]])
+        qd = np.array([z[1], z[5], z[3]])
+        F = free_coords(mode)
+        qd_F = qd[F]
+        M = self.mass_matrix_single(q[1], q[2])
+        C = self._coriolis(q, qd * np.isin(np.arange(3), F))
+        D = self._damping_single()
+        Bq = self._input_map_single()
+        Bq[0, 0] = 1.0 / p.r
+        g = -self.gravity_grad_single(q[1], q[2])
+        rhs = (Bq @ u + g)[F] - (C + D)[np.ix_(F, F)] @ qd_F
+        qdd_F = la.solve(M[np.ix_(F, F)], rhs)
+        zdot = np.zeros(NX)
+        for n, i in enumerate(F):
+            zdot[_Q_POS[i]] = qd[i]
+            zdot[_Q_VEL[i]] = qdd_F[n]
+        return zdot
+
+    def lock_torque(self, mode: ContactMode, z: np.ndarray, u: np.ndarray) -> float:
+        """
+        Generalised torque on the leg coordinate that the contacts must
+        supply to keep the leg locked in a two-contact mode (FOUR_WD,
+        OBLIQUE): the moment about the contact wheel of the other wheel's
+        normal force.  Divided by the wheel spacing it is that normal
+        force; it must stay >= 0 (unilateral contact) and reaches 0 when
+        that wheel lifts.
+        """
+        p = self.p
+        q = np.array([z[0], z[4], z[2]])
+        qd = np.array([z[1], z[5], z[3]])
+        F = free_coords(mode)
+        zdot = self.dynamics(mode, z, u)
+        qdd = np.array([zdot[1], zdot[5], zdot[3]])
+        M = self.mass_matrix_single(q[1], q[2])
+        C = self._coriolis(q, qd * np.isin(np.arange(3), F))
+        D = self._damping_single()
+        Bq = self._input_map_single()
+        Bq[0, 0] = 1.0 / p.r
+        g = -self.gravity_grad_single(q[1], q[2])
+        tau = M @ qdd + (C + D) @ qd - g - Bq @ u
+        return float(tau[1])
+
+    def inverse_dynamics(self, mode: ContactMode, z: np.ndarray,
+                         zdd: np.ndarray) -> np.ndarray:
+        """
+        Least-squares input that produces the accelerations `zdd` (same
+        layout as z: entries 1, 3, 5 are s_dd, theta_dd, lam_dd) in the
+        given mode.  Two inputs for up to three coordinates, so the fit
+        is exact only when the motion is dynamically consistent.
+        """
+        p = self.p
+        q = np.array([z[0], z[4], z[2]])
+        qd = np.array([z[1], z[5], z[3]])
+        qdd = np.array([zdd[1], zdd[5], zdd[3]])
+        F = free_coords(mode)
+        M = self.mass_matrix_single(q[1], q[2])
+        C = self._coriolis(q, qd * np.isin(np.arange(3), F))
+        D = self._damping_single()
+        Bq = self._input_map_single()
+        Bq[0, 0] = 1.0 / p.r
+        g = -self.gravity_grad_single(q[1], q[2])
+        rhs = (M[np.ix_(F, F)] @ qdd[F] + (C + D)[np.ix_(F, F)] @ qd[F] - g[F])
+        u, *_ = np.linalg.lstsq(Bq[F, :], rhs, rcond=None)
+        return u
+
+    def linearize_at(self, mode: ContactMode, z0: np.ndarray, u0: np.ndarray,
+                     h: float = 1e-6):
+        """
+        Linearise `dynamics` about (z0, u0) by central differences:
+        z_dot ~= A z + B u + c.  Unlike `linearize`, this keeps the
+        velocity-dependent (Coriolis) terms, which matter along a fast
+        leg roll.
+        """
+        z0 = np.asarray(z0, dtype=float)
+        u0 = np.asarray(u0, dtype=float)
+        f0 = self.dynamics(mode, z0, u0)
+        A = np.zeros((NX, NX))
+        B = np.zeros((NX, NU))
+        for j in range(NX):
+            dz = np.zeros(NX)
+            dz[j] = h
+            A[:, j] = (self.dynamics(mode, z0 + dz, u0)
+                       - self.dynamics(mode, z0 - dz, u0)) / (2.0 * h)
+        for j in range(NU):
+            du = np.zeros(NU)
+            du[j] = h
+            B[:, j] = (self.dynamics(mode, z0, u0 + du)
+                       - self.dynamics(mode, z0, u0 - du)) / (2.0 * h)
+        c = f0 - A @ z0 - B @ u0
+        return A, B, c
+
+    # ------------------------------------------------------------------
     # Public entry points
     # ------------------------------------------------------------------
 
     def linearize(self, mode: ContactMode, lam0: float, theta0: float):
+        """
+        Linearise about (lam0, theta0) at rest with zero input.  The two
+        flat-ground modes use the closed-form linearisations above; the
+        stair modes use `linearize_at` on the general dynamics.
+        """
         if mode == ContactMode.FOUR_WD:
             return self.linearize_4wd(theta0)
-        return self.linearize_single(lam0, theta0)
+        if mode == ContactMode.SINGLE_CONTACT:
+            return self.linearize_single(lam0, theta0)
+        z0 = np.zeros(NX)
+        z0[2], z0[4] = theta0, lam0
+        return self.linearize_at(mode, z0, np.zeros(NU))
 
     def equilibrium_leg_angle(self, theta_ref: float) -> float:
         """

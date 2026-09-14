@@ -14,10 +14,11 @@ Cost:
 
 Constraints:
     z_0 = z_meas
-    z_{k+1} = Ad z_k + Bd u_k + cd
-    u_min <= u_k <= u_max
-    |theta_k| <= theta_max + e_k         (soft)
-    |u_t,k + kappa u_d,k| <= tip_max     (4WD tipping; +inf otherwise)
+    z_{k+1} = Ad_k z_k + Bd_k u_k + cd_k          (time-varying model)
+    u_min,k <= u_k <= u_max,k
+    |theta_k| <= theta_max + e_k                   (soft)
+    tip_lo,k <= u_t,k + kappa_k u_d,k <= tip_hi,k  (two-contact tipping;
+                                                    +-inf otherwise)
     e_k >= 0
 
 The sparsity pattern is fixed at construction so that every subsequent
@@ -77,12 +78,14 @@ class MPCQP:
         self._u = np.zeros(self.m)
 
         # Placeholder model to set up the solver
-        Ad = np.eye(NX)
-        Bd = np.zeros((NX, NU))
-        cd = np.zeros(NX)
-        self._Aval = self._constraint_values(Ad, Bd, 0.0)
-        self._fill_bounds(np.zeros(NX), cd, np.full(NU, -1.0), np.full(NU, 1.0),
-                          np.inf)
+        Ad = self._per_stage(np.eye(NX), N, (NX, NX))
+        Bd = self._per_stage(np.zeros((NX, NU)), N, (NX, NU))
+        cd = self._per_stage(np.zeros(NX), N, (NX,))
+        self._Aval = self._constraint_values(Ad, Bd, np.zeros(N))
+        self._fill_bounds(np.zeros(NX), cd,
+                          self._per_stage(np.full(NU, -1.0), N, (NU,)),
+                          self._per_stage(np.full(NU, 1.0), N, (NU,)),
+                          np.full(N, -np.inf), np.full(N, np.inf))
 
         self.prob = osqp.OSQP()
         self.prob.setup(P=self._P_csc(self._Pval), q=self._q,
@@ -224,42 +227,51 @@ class MPCQP:
             vals.append(2.0 * self.rho2)
         return np.array(vals)
 
+    @staticmethod
+    def _per_stage(x, N, shape):
+        """Broadcast a per-solve or per-stage quantity to shape (N, *shape)."""
+        x = np.asarray(x, dtype=float)
+        if x.shape == tuple(shape):
+            return np.broadcast_to(x, (N,) + tuple(shape))
+        assert x.shape == (N,) + tuple(shape), (x.shape, N, shape)
+        return x
+
     def _constraint_values(self, Ad, Bd, kappa):
         N = self.N
         vals = []
         vals += [1.0] * NX
         for k in range(N):
             for i in range(NX):
-                vals += list(-Ad[i, :])
-                vals += list(-Bd[i, :])
+                vals += list(-Ad[k][i, :])
+                vals += list(-Bd[k][i, :])
                 vals.append(1.0)
         vals += [1.0] * (NU * N)
         for k in range(1, N + 1):
             vals += [1.0, -1.0, 1.0, 1.0]
         for k in range(N):
-            vals += [kappa, 1.0]
+            vals += [kappa[k], 1.0]
         vals += [1.0] * N
         return np.array(vals)
 
-    def _fill_bounds(self, z0, cd, u_min, u_max, tip_max):
+    def _fill_bounds(self, z0, cd, u_min, u_max, tip_lo, tip_hi):
         N = self.N
         l, u = self._l, self._u
         l[self.r_init:self.r_init + NX] = z0
         u[self.r_init:self.r_init + NX] = z0
         for k in range(N):
             r0 = self.r_dyn + NX * k
-            l[r0:r0 + NX] = cd
-            u[r0:r0 + NX] = cd
+            l[r0:r0 + NX] = cd[k]
+            u[r0:r0 + NX] = cd[k]
         for k in range(N):
             r0 = self.r_ubox + NU * k
-            l[r0:r0 + NU] = u_min
-            u[r0:r0 + NU] = u_max
+            l[r0:r0 + NU] = u_min[k]
+            u[r0:r0 + NU] = u_max[k]
         for k in range(1, N + 1):
             r = self.r_pitch + 2 * (k - 1)
             l[r], u[r] = -np.inf, self.theta_max
             l[r + 1], u[r + 1] = -self.theta_max, np.inf
-        l[self.r_tip:self.r_tip + N] = -tip_max
-        u[self.r_tip:self.r_tip + N] = tip_max
+        l[self.r_tip:self.r_tip + N] = tip_lo
+        u[self.r_tip:self.r_tip + N] = tip_hi
         l[self.r_slack:self.r_slack + N] = 0.0
         u[self.r_slack:self.r_slack + N] = np.inf
 
@@ -272,7 +284,7 @@ class MPCQP:
             W = P_terminal if k == N else self.Q
             q[self.iz(k):self.iz(k) + NX] = -2.0 * (W @ z_ref[k])
         for k in range(N):
-            q[self.iu(k):self.iu(k) + NU] = -2.0 * (self.R @ u_ref)
+            q[self.iu(k):self.iu(k) + NU] = -2.0 * (self.R @ u_ref[k])
         for k in range(1, N + 1):
             q[self.ie(k)] = self.rho1
 
@@ -288,15 +300,28 @@ class MPCQP:
         self.prob.update(Px=self._Pval[self._P_perm])
 
     def solve(self, z0, Ad, Bd, cd, z_ref, u_ref, u_min, u_max,
-              kappa=0.0, tip_max=np.inf):
+              kappa=0.0, tip_lo=-np.inf, tip_hi=np.inf):
         """
         Solve for the current state and model.
 
+        The model (Ad, Bd, cd), the input bounds, the input reference and
+        the tipping constraint (kappa, tip_lo, tip_hi) may each be given
+        once for the whole horizon or per stage with a leading axis of N.
         z_ref: (N+1, NX) array of state references.
         Returns (u_traj (N, NU), z_traj (N+1, NX), ok).
         """
+        N = self.N
+        Ad = self._per_stage(Ad, N, (NX, NX))
+        Bd = self._per_stage(Bd, N, (NX, NU))
+        cd = self._per_stage(cd, N, (NX,))
+        u_ref = self._per_stage(u_ref, N, (NU,))
+        u_min = self._per_stage(u_min, N, (NU,))
+        u_max = self._per_stage(u_max, N, (NU,))
+        kappa = self._per_stage(kappa, N, ())
+        tip_lo = self._per_stage(tip_lo, N, ())
+        tip_hi = self._per_stage(tip_hi, N, ())
         self._Aval = self._constraint_values(Ad, Bd, kappa)
-        self._fill_bounds(z0, cd, u_min, u_max, tip_max)
+        self._fill_bounds(z0, cd, u_min, u_max, tip_lo, tip_hi)
         self._fill_linear(z_ref, u_ref, self._P_terminal)
         self.prob.update(q=self._q, l=self._l, u=self._u,
                          Ax=self._Aval[self._A_perm])
