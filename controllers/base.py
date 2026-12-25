@@ -134,6 +134,10 @@ class BalanceControllerBase(ABC):
         """Terrain probe reading (see RobotState).  Default: no-op."""
         pass
 
+    def set_terrain_profile(self, offsets, heights) -> None:
+        """Raw terrain probe samples (see RobotState).  Default: no-op."""
+        pass
+
     def set_drive_mode(self, mode) -> None:
         """Notify the controller of a requested drive mode.  Default: no-op.
 

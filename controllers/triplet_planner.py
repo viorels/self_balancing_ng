@@ -238,6 +238,13 @@ class TripletPlanner:
         self._phase_t0 = 0.0
         self._cooldown_until = 0.0
         self._reset_pending = False
+        # Set by the controller when steps are planned elsewhere
+        # (controllers/step_planner.py): this planner then leaves the
+        # terrain alone, and holds its flip and its re-latch while a
+        # planned step is running.
+        self.terrain_logic = True
+        self.inhibit_flip = False
+        self.hold_relatch = False
         self.dcm = 0.0
         self.dcm_margin = 0.0
         self.t_capture = float('inf')
@@ -748,6 +755,7 @@ class TripletPlanner:
         if not self._initialised:
             self.initialise(phi_L, phi_R)
         elif (self.phase == FlipPhase.NORMAL
+              and not self.hold_relatch
               and self.step_phase == StepPhase.NONE
               and self.step2_phase == Step2Phase.NONE
               and not (self._ramp_L.active or self._ramp_R.active)):
@@ -776,6 +784,11 @@ class TripletPlanner:
             falling_dir = 1.0 if predicted_peak_theta > 0.0 else -1.0
         if abs(theta) > self.theta_trigger and theta * theta_dot > 0.0:
             falling_dir = 1.0 if theta > 0.0 else -1.0
+        if self.inhibit_flip:
+            # A planned step leans the body on purpose.
+            falling_dir = 0.0
+            if self.phase == FlipPhase.ARMED:
+                self.phase = FlipPhase.NORMAL
 
         # --- Flip state machine (2WD only) ---
         # The 2WD step owns the hub ramps mid-manoeuvre: a flip fired
@@ -833,7 +846,11 @@ class TripletPlanner:
         pL, vL = self._ramp_L.update(t)
         pR, vR = self._ramp_R.update(t)
 
-        if self.step2_phase == Step2Phase.NONE:
+        if not self.terrain_logic:
+            self.hold_for_drop = False
+            self.v_cap = float('inf')
+            step, step2 = {}, {}
+        elif self.step2_phase == Step2Phase.NONE:
             step = self._step_update(t, theta, theta_dot, lam, lam_dot,
                                      lam_pivot, v_cmd, terrain_dist,
                                      terrain_height)
@@ -842,8 +859,10 @@ class TripletPlanner:
             # PULL drives with a live position target: keep it gentle.
             self.v_cap = self.step_approach_speed
             step = {}
-        step2 = self._step2_update(t, theta, theta_dot, lam, lam_dot, v_cmd,
-                                   v_meas, terrain_dist, terrain_height)
+        if self.terrain_logic:
+            step2 = self._step2_update(t, theta, theta_dot, lam, lam_dot,
+                                       v_cmd, v_meas, terrain_dist,
+                                       terrain_height)
         freeze = step.get('freeze', False) or step2.get('freeze', False)
         step.update(step2)
         step['freeze'] = freeze

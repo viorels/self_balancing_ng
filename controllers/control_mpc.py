@@ -1,14 +1,23 @@
 """
-Mode-scheduled linear MPC balance controller for the tribot.
+Model predictive balance controller for the tribot.
 
-Architecture (see docs/plans/DYNAMIC_CONTROLLER_RECOMMENDATION.md):
+Architecture (see docs/MPC_CONTROLLER.md):
 
+  terrain map (TerrainMap)   probe scans turned into a ground profile; the
+                             hub located against the terrain features
+  steps    (StepPlanner,     one statically balanced plan per riser or
+            ManoeuvreExecutor)  drop, run phase by phase on what the robot
+                             actually does (stair_strategy = 'planned')
   planner  (TripletPlanner)  drive-mode transitions, DCM flip trigger,
                              per-side hub joint references
   MPC      (this file)       one constrained QP over the planar model with
                              states [s, s_dot, theta, theta_dot, lam, lam_dot]
-                             and inputs [u_d, u_t]; scheduled between the
-                             4WD (leg locked) and single-contact models
+                             and inputs [u_d, u_t].  Each prediction stage
+                             has its own model, linearised on the
+                             terrain-aware plant (controllers/hybrid_plant.py)
+                             in the contact mode in force: one wheel
+                             rolling, or two wheels with the leg locked, on
+                             the flat or on a slope
   yaw PI                     differential drive torque, decoupled
   leg PD                     antisymmetric hub torque tracking the planner's
                              per-side references (mode transitions), or
@@ -17,8 +26,8 @@ Architecture (see docs/plans/DYNAMIC_CONTROLLER_RECOMMENDATION.md):
 
 Actuator allocation is not hand-tuned: the QP decides how much of the
 pitch correction comes from the wheels (1 Nm each) and how much from the
-hub motors (5 Nm each) through the cost weights and the torque limits,
-including the 4WD tipping constraint.
+hub motors (5 Nm each) through the cost weights, the torque limits and the
+contact-force rows (lift-off, friction) taken from the model.
 
 Sign conventions inside the controller follow controllers/mpc_plant.py
 (forward-lean positive); the simulator's pitch is converted on entry with
@@ -36,11 +45,14 @@ from scipy import linalg as la
 from robot_state import DriveMode
 
 from .base import BalanceControllerBase, StateReference
+from .hybrid_plant import HybridPlant, discretize_batch
 from .mpc_plant import (
     NX, NU, PITCH_SIGN, ContactMode, PlanarPlant, PlantParams,
     discretize, grounded_wheel_offset, wrap120,
 )
 from .mpc_qp import MPCQP
+from .step_planner import ManoeuvreExecutor, StepPlanner
+from .terrain_map import HubOdometry, TerrainMap
 from .triplet_planner import TripletPlanner, FlipPhase, StepPhase
 
 _PI_3 = math.pi / 3.0
@@ -64,13 +76,57 @@ class MPCBalanceController(BalanceControllerBase):
         self.Q_4wd[:, 4:] = 0.0
         self.R = np.diag(m.r_diag)
         self.Rd = np.diag(m.rd_diag)
+        # While a planned step runs the wheel must stay where it stands.
+        self.Q_plan_single = self.Q_single.copy()
+        self.Q_plan_single[0, 0] = m.plan_q_position
+        self.Q_plan_single[1, 1] = m.plan_q_velocity
+        self.Q_plan_4wd = self.Q_4wd.copy()
+        self.Q_plan_4wd[0, 0] = m.plan_q_position
+        self.Q_plan_4wd[1, 1] = m.plan_q_velocity
         self.qp = MPCQP(self.N, self.Q_single, self.R, self.Rd,
                         theta_max=m.theta_soft_limit,
                         rho1=m.slack_linear, rho2=m.slack_quadratic,
-                        max_iter=m.max_iter, eps=m.solver_eps)
+                        max_iter=m.max_iter, eps=m.solver_eps, n_rows=5)
+
+        # --- Terrain-aware model, time-varying prediction ---
+        self.hp = HybridPlant(self.params)
+        self._mode_S = self.hp.mode('S', 0)       # one wheel rolling
+        self._mode_D = self.hp.mode('D', 0, 2)    # two wheels, leg locked
+        self.ltv = m.ltv_enabled
+        self.ltv_rate_clip = m.ltv_rate_clip
+        self.slope_enabled = m.slope_enabled
+        self.slope_alpha = min(1.0, (1.0 / config.control.control_rate_hz)
+                               / max(m.slope_filter_tau, 1e-3))
+        self.slope_max = math.radians(m.slope_max_deg)
+        self.use_rows = m.contact_rows
+        weight = self.params.m_total * self.params.g
+        self.n_min_single = m.normal_force_min * weight
+        self.n_min_double = 0.5 * (1.0 - m.tipping_safety) * weight
+        self.mu = config.terrain.ground_friction * m.friction_safety
+        self._slope = 0.0
+        self._probe = (None, None)
+        self._ltv_cache = None        # (mode, beta, Zl, Ul, models, rows)
+        self._lin_mode = None         # contact mode of the last linearisation
+        self._P_point = None          # (mode, beta, theta, lam) of the terminal cost
+        self._trim_cache = {}
+        self._ltv_active = False
 
         # --- Event layer ---
         self.planner = TripletPlanner(config, self.plant)
+
+        # --- Terrain map and planned steps ---
+        self.tmap = TerrainMap()
+        self.hub_odom = HubOdometry(config.robot.triplet_radius)
+        self._last_scan = None
+        self.x_map = 0.0
+        self.strategy = m.stair_strategy
+        self.executor = None
+        self._directive = None
+        if self.strategy == 'planned':
+            self.step_planner = StepPlanner(self.hp, config)
+            self.executor = ManoeuvreExecutor(self.step_planner, config,
+                                              int(m.horizon), float(m.dt_pred))
+            self.planner.terrain_logic = False
 
         # --- Limits ---
         self.tau_drive = config.motor.max_torque
@@ -181,6 +237,16 @@ class MPCBalanceController(BalanceControllerBase):
         self._lin_point = (None, None)
         self._holding = False
         self._terrain = (float('inf'), 0.0, 0.0)
+        self._slope = 0.0
+        self._ltv_cache = None
+        self._P_point = None
+        self.tmap.reset()
+        self.hub_odom.reset()
+        self._last_scan = None
+        self.x_map = 0.0
+        self._directive = None
+        if self.executor is not None:
+            self.executor.reset()
         self.planner.reset()
 
     def set_velocity_command(self, velocity):
@@ -208,6 +274,9 @@ class MPCBalanceController(BalanceControllerBase):
 
     def set_terrain_ahead(self, distance, height, clearance):
         self._terrain = (distance, height, clearance)
+
+    def set_terrain_profile(self, offsets, heights):
+        self._probe = (offsets, heights)
 
     @property
     def plans_triplet_torque(self) -> bool:
@@ -251,7 +320,20 @@ class MPCBalanceController(BalanceControllerBase):
             "requested_lean": float(self._requested_lean),
             "yaw_int":        float(self._yaw_int),
             "fallen":         float(self.fallen),
+            "slope_deg":      float(math.degrees(self._slope)),
+            "ltv":            float(self._ltv_active),
+            "row_slack":      float(self.qp.last_row_slack),
+            "x_map":          float(self.x_map),
+            "map_edges":      float(len(self.tmap.landmarks())),
         }
+        dv = self._directive
+        if dv is not None:
+            d.update({
+                "exec_phase":  float(dv.phase),
+                "exec_gap":    float(dv.gap),
+                "exec_height": float(dv.height),
+                "exec_steps":  float(self.executor.steps_done),
+            })
         if out is not None:
             d.update({
                 "phi_ref_L":   float(out.phi_ref_L),
@@ -340,6 +422,161 @@ class MPCBalanceController(BalanceControllerBase):
                        [self.u_d_max, self.u_t_max])
 
     # ------------------------------------------------------------------
+    # Terrain-aware, time-varying prediction
+    # ------------------------------------------------------------------
+
+    def _update_slope(self, theta, steady_4wd, steady_2wd):
+        """
+        Ground inclination under the robot (rad, uphill positive).
+
+        In 4WD both lower wheels are on the ground, so the cluster's
+        absolute rotation IS the slope (hub encoders minus pitch).  In 2WD
+        the cluster says nothing about the ground; the terrain probe's
+        first rays, right ahead of the contact, do.
+        """
+        if not self.slope_enabled:
+            self._slope = 0.0
+            return
+        meas = None
+        if steady_4wd:
+            meas = wrap120(0.5 * (self._phi_L + self._phi_R) - theta)
+        elif steady_2wd:
+            offsets, heights = self._probe
+            if heights is not None and len(heights) >= 9:
+                dh = np.diff(heights[:9])
+                dx = float(offsets[1] - offsets[0])
+                # A riser or a drop within the window is not a slope.
+                if np.abs(dh).max() < dx * math.tan(self.slope_max):
+                    meas = math.atan(float(dh.mean()) / dx)
+        if meas is not None and abs(meas) <= self.slope_max:
+            self._slope += self.slope_alpha * (meas - self._slope)
+
+    def _mode_setup(self, mode, beta):
+        """Terrain-aware mode, its parameters and the locked leg angle."""
+        if mode == ContactMode.FOUR_WD:
+            # Wheels 0 (front) and 2 (rear) on the same plane: the cluster
+            # is tilted with the ground, lam = -(60 deg + slope).
+            return self._mode_D, [0.0, 0.0, beta, 0.0, 0.0, beta], -_PI_3 - beta
+        return self._mode_S, [0.0, 0.0, beta], None
+
+    def _trim(self, mode, beta, theta_ref):
+        """Stationary leg angle and input at a body pitch (cached)."""
+        key = (mode, round(beta / 0.004), round(theta_ref / 0.004))
+        hit = self._trim_cache.get(key)
+        if hit is None:
+            md, par, lam_lock = self._mode_setup(mode, key[1] * 0.004)
+            z_eq, u_eq = md.trim(par, key[2] * 0.004,
+                                 lam_guess=0.0 if lam_lock is None else lam_lock)
+            hit = (float(z_eq[4]), u_eq)
+            if len(self._trim_cache) > 4000:
+                self._trim_cache.clear()
+            self._trim_cache[key] = hit
+        return hit
+
+    def _ltv_models(self, mode, z0, beta, directive=None):
+        """
+        One model per prediction stage, plus the contact-force rows.
+        Returns ((Ad, Bd, cd), rows).
+
+        The stages are linearised along the previous prediction shifted
+        to now.  When there is none (first tick, a contact mode just
+        changed) they are linearised at the measured state, or, while a
+        planned step runs (`directive`), along the step plan's reference
+        for the phase.
+        """
+        md, par, lam_lock = self._mode_setup(mode, beta)
+        N = self.N
+        cache = self._ltv_cache
+        planned = directive is not None
+        if planned and directive.lam_lock is not None:
+            lam_lock = directive.lam_lock
+        prev_ok = (self.solve_ok and self.z_traj is not None
+                   and self._lin_mode == mode)
+        self._lin_mode = mode
+        if planned and not prev_ok:
+            # First tick of a phase: along the step plan's reference.
+            Zl = directive.z_ref[:-1].copy()
+            Ul = directive.u_ref.copy()
+            Zl[0] = z0
+        elif prev_ok and (planned or cache is not None):
+            a = self.control_period / self.dt
+            Zl = self.z_traj[:-1] + a * (self.z_traj[1:] - self.z_traj[:-1])
+            Ul = self.u_traj.copy()
+            Zl[0] = z0
+        else:
+            Zl = np.tile(z0, (N, 1))
+            Ul = np.zeros((N, NU))
+        # The model holds at any angle; outside a planned step the clamp
+        # only guards against a wild previous plan.
+        c = 2.4 if planned else self.lin_clip
+        Zl[:, 2] = np.clip(Zl[:, 2], -c, c)
+        Zl[:, 4] = np.clip(Zl[:, 4], -c, c) if lam_lock is None else lam_lock
+        Zl[:, [3, 5]] = np.clip(Zl[:, [3, 5]], -self.ltv_rate_clip,
+                                self.ltv_rate_clip)
+        if lam_lock is not None:
+            Zl[:, 5] = 0.0
+        Ul[:, 0] = np.clip(Ul[:, 0], -self.u_d_max, self.u_d_max)
+        Ul[:, 1] = np.clip(Ul[:, 1], -self.u_t_max, self.u_t_max)
+
+        # Reuse the last linearisation while the plan has barely moved.
+        if (not planned and cache is not None and cache[0] == mode
+                and abs(cache[1] - beta) < 0.003
+                and np.abs(cache[2][:, [2, 4]] - Zl[:, [2, 4]]).max() < 0.01
+                and np.abs(cache[2][:, [1, 3, 5]] - Zl[:, [1, 3, 5]]).max() < 0.15
+                and np.abs(cache[3] - Ul).max() < 0.1):
+            return cache[4], cache[5]
+
+        A, B, cc, Fz, Fu, Fc = md.lin_traj(Zl, Ul, par, forces=True)
+        models = discretize_batch(A, B, cc, self.dt)
+        rows = None
+        if self.use_rows:
+            mu = self.mu
+            if mode == ContactMode.FOUR_WD:       # forces [N1, T1, N2]
+                comb = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0],
+                                 [mu, -1.0, mu], [mu, 1.0, mu]])
+                # A planned weight transfer unloads one wheel on purpose.
+                n_min = 0.5 if planned else self.n_min_double
+                low = np.array([n_min, n_min, 0.0, 0.0])
+            else:                                  # forces [N, T]
+                comb = np.array([[1.0, 0.0], [mu, -1.0], [mu, 1.0]])
+                low = np.array([self.n_min_single, 0.0, 0.0])
+            G = np.einsum('cf,kfj->kcj', comb, Fz)
+            H = np.einsum('cf,kfj->kcj', comb, Fu)
+            g = low[None, :] - np.einsum('cf,kf->kc', comb, Fc)
+            if planned and mode != ContactMode.FOUR_WD:
+                # Tread edge behind the landed wheel (s >= s_min) and the
+                # next riser in front of it (s <= s_max).
+                for bound, sign in ((directive.s_min, 1.0), (directive.s_max, -1.0)):
+                    if bound is None:
+                        continue
+                    Gs = np.zeros((N, 1, NX))
+                    Gs[:, 0, 0] = sign
+                    G = np.concatenate([G, Gs], axis=1)
+                    H = np.concatenate([H, np.zeros((N, 1, NU))], axis=1)
+                    g = np.concatenate([g, np.full((N, 1), sign * bound)], axis=1)
+            rows = (G, H, g)
+        self._ltv_cache = None if planned else (mode, beta, Zl, Ul, models, rows)
+
+        # Terminal cost: refresh when the end of the horizon has moved.
+        pt = (mode, beta, Zl[-1, 2], Zl[-1, 4], planned)
+        old = self._P_point
+        if (old is None or old[0] != mode or abs(old[1] - beta) > 0.02
+                or old[4] != planned
+                or abs(old[2] - pt[2]) > math.radians(3.0)
+                or abs(old[3] - pt[3]) > math.radians(3.0)):
+            if planned:
+                Q = self.Q_plan_4wd if mode == ContactMode.FOUR_WD \
+                    else self.Q_plan_single
+            else:
+                Q = self.Q_4wd if mode == ContactMode.FOUR_WD else self.Q_single
+            P = self._terminal_cost(mode, models[0][-1], models[1][-1], Q)
+            self.qp.set_weights(Q, P)
+            self._P_terminal = P
+            self._P_point = pt
+        self._lin_point = (None, None)      # the frozen model is stale now
+        return models, rows
+
+    # ------------------------------------------------------------------
     # Main tick
     # ------------------------------------------------------------------
 
@@ -395,6 +632,32 @@ class MPCBalanceController(BalanceControllerBase):
         lam_pivot = -(af_L + 0.5 * wrap120(af_R - af_L))
         lam_dot_raw = theta_dot - 0.5 * (self._phid_L + self._phid_R)
 
+        # --- Terrain map: probe scans located on the terrain ---
+        x_hub = self.hub_odom.update(position, -a_L, -a_R, self._slope)
+        offsets, heights = self._probe
+        if heights is not None and heights is not self._last_scan:
+            self.tmap.update(x_hub, offsets, heights)
+            self._last_scan = heights
+        self.x_map = self.tmap.locate(x_hub)
+
+        # --- Planned steps ---
+        dv = None
+        if self.executor is not None:
+            last = self._last_out
+            steady = last is None or not (last.transitioning or last.flipping
+                                          or last.settling)
+            dv = self.executor.update(
+                sim_time, T, position, forward_velocity, theta, theta_dot,
+                lam_raw, lam_dot_raw, self.x_map, self.tmap,
+                self.planner.mode == DriveMode.TWO_WD and steady, steady,
+                self._velocity_command)
+            self.planner.inhibit_flip = dv.inhibit_flip
+            self.planner.hold_relatch = dv.active
+            if dv.request_2wd:
+                self.planner.request_mode(DriveMode.TWO_WD, sim_time)
+        self._directive = dv
+        plan_active = dv is not None and dv.active
+
         # --- Event layer ---
         peak_theta = 0.0
         if self.z_traj is not None:
@@ -410,17 +673,36 @@ class MPCBalanceController(BalanceControllerBase):
                                   v_meas=forward_velocity,
                                   terrain_dist=t_dist, terrain_height=t_height)
         self._last_out = out
-        mode = self._select_mode(a_L, a_R, out)
+        mode = dv.mode if plan_active else self._select_mode(a_L, a_R, out)
+
+        # --- Prediction model: time-varying on the terrain-aware model in
+        #     normal operation; the frozen flat-ground model while one of
+        #     the hand-written step manoeuvres or a flip is in charge
+        #     (they are tuned against it) ---
+        manoeuvre = (out.step_phase != StepPhase.NONE or out.step2_phase != 0
+                     or out.flipping or out.settling)
+        steady = not (manoeuvre or out.transitioning)
+        self._update_slope(theta,
+                           steady and self.planner.mode == DriveMode.FOUR_WD,
+                           steady and self.planner.mode == DriveMode.TWO_WD)
+        ltv = plan_active or (self.ltv and not manoeuvre)
+        beta = self._slope if (ltv and not plan_active) else 0.0
+        self._ltv_active = ltv
+        lam_lock = self._mode_setup(mode, beta)[2] if ltv else None
+        if plan_active and dv.lam_lock is not None:
+            lam_lock = dv.lam_lock
 
         # --- State estimate in planar coordinates ---
         if mode == ContactMode.SINGLE_CONTACT:
             lam, lam_dot = lam_raw, lam_dot_raw
-            if out.lam_ref is not None:
+            if plan_active:
+                lam = dv.lam_branch + wrap120(lam_raw - dv.lam_branch)
+            elif out.lam_ref is not None:
                 # Unwrap the 120-deg periodic leg angle onto the branch of
                 # the reference so a full roll over the pivot is continuous.
                 lam = out.lam_ref + wrap120(lam_raw - out.lam_ref)
         else:
-            lam, lam_dot = 0.0, 0.0
+            lam, lam_dot = (0.0 if lam_lock is None else lam_lock), 0.0
         z0 = np.array([position, forward_velocity, theta, theta_dot, lam, lam_dot])
         self.z0 = z0
 
@@ -428,7 +710,17 @@ class MPCBalanceController(BalanceControllerBase):
         driving = abs(self._velocity_command) > 1e-4
         if out.reset_position:
             self.target_position = position
-        if out.freeze_position or out.hold_for_drop:
+        if plan_active:
+            # The step plan holds the wheel where the phase began.
+            v_cmd = 0.0
+            self.target_position = float(dv.z_ref[0, 0])
+            self._holding = True
+        elif dv is not None and dv.hold_at is not None:
+            # Stopping at the stance point in front of a step.
+            v_cmd = 0.0
+            self.target_position = dv.hold_at
+            self._holding = True
+        elif out.freeze_position or out.hold_for_drop:
             # Hold the position where the hold began (latched once).
             v_cmd = 0.0
             if not self._holding:
@@ -443,6 +735,8 @@ class MPCBalanceController(BalanceControllerBase):
             v_cmd = self._velocity_command
             if v_cmd > 0.0:
                 v_cmd = min(v_cmd, out.v_cap)
+                if dv is not None:
+                    v_cmd = min(v_cmd, dv.v_cap)
             if driving:
                 self.target_position += v_cmd * T
                 self._was_driving = True
@@ -467,29 +761,58 @@ class MPCBalanceController(BalanceControllerBase):
         if out.theta_ref is not None:
             theta_ref, theta_rate_ref = out.theta_ref, 0.0
         lam_rate_ref = 0.0
-        if out.lam_ref is not None:
+        u_trim = None
+        if plan_active:
+            lam_ref = float(dv.z_ref[0, 4])
+        elif out.lam_ref is not None:
             lam_ref, lam_rate_ref = out.lam_ref, out.lam_rate
+        elif ltv:
+            # Stationary point of the terrain-aware model: on a slope the
+            # leg leans into it and the input carries the weight.
+            lam_ref, u_trim = self._trim(mode, beta, theta_ref)
         elif mode == ContactMode.SINGLE_CONTACT:
             lam_ref = self.plant.equilibrium_leg_angle(theta_ref)
         else:
             lam_ref = 0.0
 
         # --- Model for this tick ---
-        clip = self.step_lin_clip if out.force_single_contact else None
-        self._update_model(mode, lam, theta, clip=clip)
+        rows = None
+        if ltv:
+            (Ad, Bd, cd), rows = self._ltv_models(
+                mode, z0, beta, dv if plan_active else None)
+            self._Ad, self._Bd, self._cd = Ad[0], Bd[0], cd[0]
+            self._mode = mode
+        else:
+            self._ltv_cache = None
+            self._P_point = None
+            self._lin_mode = None
+            clip = self.step_lin_clip if out.force_single_contact else None
+            self._update_model(mode, lam, theta, clip=clip)
+            Ad, Bd, cd = self._Ad, self._Bd, self._cd
         self.qp.theta_max = (self.step_pitch_limit if out.relax_limits
                              else self.theta_soft_limit)
+        if plan_active:
+            self.qp.theta_max = dv.pitch_limit
 
         z_ref = np.zeros((self.N + 1, NX))
         for k in range(self.N + 1):
             z_ref[k] = [self.target_position + v_cmd * k * self.dt, v_cmd,
                         theta_ref, theta_rate_ref,
                         lam_ref + lam_rate_ref * k * self.dt, lam_rate_ref]
+        if plan_active:
+            z_ref = dv.z_ref.copy()
         self.z_ref0 = z_ref[0]
-        u_ref = self._equilibrium_input(z_ref[0])
+        if plan_active:
+            u_ref = np.clip(dv.u_ref, [-self.u_d_max, -self.u_t_max],
+                            [self.u_d_max, self.u_t_max])
+        elif u_trim is not None:
+            u_ref = np.clip(u_trim, [-self.u_d_max, -self.u_t_max],
+                            [self.u_d_max, self.u_t_max])
+        else:
+            u_ref = self._equilibrium_input(z_ref[0])
         if out.flipping:
             u_ref[1] = 0.0
-        self.u_ref = u_ref
+        self.u_ref = u_ref[0] if u_ref.ndim == 2 else u_ref
 
         # --- Input bounds ---
         u_min = np.array([-self.u_d_max, -self.u_t_max])
@@ -521,7 +844,11 @@ class MPCBalanceController(BalanceControllerBase):
             # Rolling over the pivot: moderate hub torque so a lagging leg
             # reference cannot yank the body.
             u_min[1], u_max[1] = -self.step_hub_limit, self.step_hub_limit
-        if mode == ContactMode.FOUR_WD and not out.flipping and (
+        if rows is not None:
+            # The model's own normal forces replace the tipping rule.
+            tip_max = np.inf
+            kappa = 0.0
+        elif mode == ContactMode.FOUR_WD and not out.flipping and (
                 not out.relax_limits or out.keep_tipping):
             tip_max = self.tip_safety * self.params.tipping_torque
             kappa = self.kappa_tip
@@ -530,9 +857,10 @@ class MPCBalanceController(BalanceControllerBase):
             kappa = 0.0
 
         # --- Solve ---
-        u_traj, z_traj, ok = self.qp.solve(z0, self._Ad, self._Bd, self._cd,
+        u_traj, z_traj, ok = self.qp.solve(z0, Ad, Bd, cd,
                                            z_ref, u_ref, u_min, u_max,
-                                           kappa=kappa, tip_max=tip_max)
+                                           kappa=kappa, tip_max=tip_max,
+                                           rows=rows)
         self.solve_ok = ok
         self.max_solve_ms = max(self.max_solve_ms, self.qp.last_solve_ms)
         if u_traj is None:

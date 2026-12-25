@@ -150,7 +150,9 @@ class TribotBalanceBot:
 
         # Terrain probe: downward rays at these forward offsets from the hub
         # (metres), terrain geoms only (geom group 3, see terrain.py).
-        self._probe_offsets = np.arange(0.0, 0.42, 0.01)
+        self._probe_offsets = np.arange(0.0, config.terrain.probe_range, 0.01)
+        self._probe_heights = np.zeros(len(self._probe_offsets))
+        self._probe_detect_range = config.terrain.probe_detect_range
         self._probe_group = np.zeros(6, dtype=np.uint8)
         self._probe_group[3] = 1
         self._probe_geomid = np.zeros(1, dtype=np.int32)
@@ -363,6 +365,11 @@ class TribotBalanceBot:
 
         hub = self.data.xpos[self.body_id]
         _, _, _, fwd_x, fwd_y = self.get_world_pose_2d()
+        # Horizontal unit vector: the offsets are distances along the
+        # ground whatever the body pitch (the body x-axis shortens by
+        # cos(pitch) when projected, which would shrink the ray spacing).
+        norm = math.hypot(fwd_x, fwd_y)
+        fwd_x, fwd_y = fwd_x / norm, fwd_y / norm
         z_start = hub[2] + 0.5
         vec = np.array([0.0, 0.0, -1.0])
         heights = []
@@ -371,11 +378,18 @@ class TribotBalanceBot:
             dist = mujoco.mj_ray(self.model, self.data, pnt, vec,
                                  self._probe_group, 1, -1, self._probe_geomid)
             heights.append(z_start - dist if dist >= 0 else -1.0)
+        noise = self.cfg.terrain.probe_noise_std
+        if noise > 0.0:
+            heights = list(np.asarray(heights)
+                           + np.random.normal(0.0, noise, len(heights)))
         z0 = heights[0]
         clearance = float(hub[2] - z0)
+        self._probe_heights = np.asarray(heights) - z0
         thr = self.cfg.terrain.probe_step_threshold
         distance, height = float('inf'), 0.0
         for d, z in zip(self._probe_offsets[1:], heights[1:]):
+            if d > self._probe_detect_range:
+                break
             if abs(z - z0) > thr:
                 distance, height = float(d), float(z - z0)
                 break
@@ -460,6 +474,8 @@ class TribotBalanceBot:
             terrain_step_distance=step_dist,
             terrain_step_height=step_height,
             ground_clearance=clearance,
+            terrain_offsets=self._probe_offsets,
+            terrain_heights=self._probe_heights,
         )
         self.state = state
         return state
@@ -524,6 +540,7 @@ class TribotBalanceBot:
         )
         self.controller.set_terrain_ahead(
             s.terrain_step_distance, s.terrain_step_height, s.ground_clearance)
+        self.controller.set_terrain_profile(s.terrain_offsets, s.terrain_heights)
 
         if not self.controller.plans_triplet_torque:
             self.triplet_ctrl_L.set_base_angle(self.triplet_base_angle)

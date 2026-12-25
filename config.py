@@ -145,6 +145,49 @@ class MPCConfig:
     # Solver
     max_iter: int = 400
     solver_eps: float = 1e-4
+    # --- Time-varying prediction on the terrain-aware model
+    #     (controllers/hybrid_plant.py) ---
+    ltv_enabled: bool = True           # linearise along the previous plan, one
+                                       # model per stage (False: one frozen
+                                       # flat-ground model, as before)
+    ltv_rate_clip: float = 6.0         # rad/s — clamp on the rates of the
+                                       # linearisation points
+    slope_enabled: bool = True         # estimate the ground slope and put it
+                                       # in the model (gravity feedforward)
+    slope_filter_tau: float = 0.10     # s
+    slope_max_deg: float = 30.0        # readings beyond this are ignored
+    contact_rows: bool = True          # soft limits on the contact forces
+                                       # (lift-off, friction) from the model
+    normal_force_min: float = 0.10     # fraction of the weight a single
+                                       # contact must keep carrying
+    friction_safety: float = 0.8       # fraction of ground friction assumed
+    # --- Planned steps (controllers/step_planner.py) ---
+    stair_strategy: str = 'planned'    # 'planned': statically balanced step
+                                       #   plans on the terrain-aware model;
+                                       # 'legacy': the hand-written step
+                                       #   manoeuvres further down
+    plan_min_height: float = 0.03      # m — smaller edges are driven over
+    plan_max_height: float = 0.16      # m — taller ones are not attempted
+    plan_plate_offset: float = 0.0111  # m — cluster plate edge beyond the line
+                                       #     between two wheel centres
+    plan_plate_margin: float = 0.005   # m — clearance kept to the stair nose
+    plan_land_margin: float = 0.02     # m — wheel contact past the nose
+    plan_rate: float = 0.5             # rad/s — mean rate of a plan phase
+    plan_phase_min: float = 0.4        # s
+    plan_lean_margin: float = -0.025   # rad — where the weight transfer stops
+                                       #       relative to "all weight on the
+                                       #       new wheel" (negative: just short
+                                       #       of it, so the old wheel still
+                                       #       bears and the cluster can brake)
+    plan_q_position: float = 100.0     # position weight while a plan runs
+    plan_q_velocity: float = 10.0      # (the wheel must stay where it stands)
+    plan_approach_speed: float = 0.1   # m/s — slowest approach to the stance
+    plan_settle_time: float = 0.25     # s at rest at the stance before starting
+    plan_lag_tolerance: float = 0.12   # rad — the plan's clock waits beyond this
+    plan_cooldown: float = 0.3         # s after a step before the next
+    plan_level_tolerance_deg: float = 2.0  # ground flatter than this counts
+                                       # as level (the 4WD -> 2WD shift before
+                                       # a step only starts on level ground)
     # --- Limits and scheduling ---
     triplet_torque_max: float = 5.0    # Nm per side
     yaw_reserve: float = 0.15          # drive torque fraction kept for yaw
@@ -262,7 +305,8 @@ class GamepadConfig:
 @dataclass
 class TerrainConfig:
     """Terrain type and stair geometry."""
-    terrain_type: str = 'box_stairs'         # 'flat', 'heightfield', or 'box_stairs'
+    # 'flat', 'heightfield', 'box_stairs', 'ramp' or 'ramp_stairs'
+    terrain_type: str = 'box_stairs'
     ground_friction: float = 0.7
     stair_num_steps: int = 2
     stair_step_depth: float = 0.20     # m
@@ -270,9 +314,23 @@ class TerrainConfig:
         default_factory=lambda: [0.1, 0.1])
     stair_width: float = 0.6           # m
     stair_start_x: float = 0.5         # m
+    stair_top_length: float = 0.0      # m — extra length of the top tread
+    stair_descend: bool = False        # steps down again behind the top tread
+                                       # (False: a cliff back to the floor)
+    # Ramp ('ramp', and the approach of 'ramp_stairs')
+    ramp_angle_deg: float = 10.0       # deg, uphill positive
+    ramp_length: float = 1.0           # m along the slope
+    ramp_start_x: float = 0.5          # m
+    ramp_plateau_length: float = 0.6   # m of level ground at the top
+    ramp_descend: bool = True          # mirror ramp down behind the plateau
     # Forward-looking terrain probe (ToF model, see TribotBalanceBot._probe_terrain)
     probe_rate_hz: int = 50
+    probe_range: float = 0.80          # m ahead of the hub, one ray per cm
+    probe_detect_range: float = 0.42   # m — reach of the "nearest height
+                                       #     change" reading used by the
+                                       #     hand-written step manoeuvres
     probe_step_threshold: float = 0.02  # m — ground height change that counts
+    probe_noise_std: float = 0.0       # m — range noise on every ray
 
 
 # ============================================================================

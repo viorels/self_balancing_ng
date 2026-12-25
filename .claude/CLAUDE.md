@@ -13,5 +13,6 @@ When answering questions or generating code, always assume familiarity with this
 ## Key conventions
 - The robot is simulated using MuJoCo
 - Main control strategy is mode-scheduled MPC (`controllers/control_mpc.py`, see `docs/MPC_CONTROLLER.md`); LQR (`control_lqr.py`) and PID remain selectable via `config.sim.controller`
-- Headless verification: `tools/run_headless.py` (scenarios) and `tools/validate_mpc_plant.py` (model vs MuJoCo)
+- Headless verification: `tools/run_headless.py` (scenarios, `--sweep` for success rates), `tools/validate_mpc_plant.py` (models vs MuJoCo), `tools/validate_terrain_map.py` (terrain map), `tools/plan_step.py` (step plan and replay)
+- Steps are planned on the terrain-aware model (`controllers/hybrid_plant.py`, `controllers/step_planner.py`, `controllers/terrain_map.py`); `mpc.stair_strategy = 'legacy'` selects the older hand-written manoeuvres
 - The main simulation entry point is `tribot_sim.py`

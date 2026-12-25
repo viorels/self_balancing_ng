@@ -33,22 +33,26 @@ uv pip install --python .venv/bin/python -r requirements.txt
 The environment lives in `.venv/` (gitignored). It must be at that exact path:
 `.mcp.json` points to `.venv/bin/python` for the MCP simulation server.
 
-Dependencies (`requirements.txt`): numpy, numpy-stl, scipy, mujoco, osqp, mcp.
-scipy and osqp are required by the MPC controller that `robot.py` loads by
-default (see `docs/MPC_CONTROLLER.md`).
+Dependencies (`requirements.txt`): numpy, numpy-stl, scipy, mujoco, osqp, mcp,
+casadi. scipy and osqp are required by the MPC controller that `robot.py`
+loads by default (see `docs/MPC_CONTROLLER.md`); casadi provides the symbolic
+terrain-aware model (`controllers/hybrid_plant.py`).
 
 Verify the install:
 
 ```bash
-.venv/bin/python -c "import mujoco, scipy, osqp, robot, controllers; print('ok')"
+.venv/bin/python -c "import mujoco, scipy, osqp, casadi, robot, controllers; print('ok')"
 ```
 
 Headless checks (no viewer needed):
 
 ```bash
-.venv/bin/python tools/validate_mpc_plant.py   # model vs MuJoCo accelerations
+.venv/bin/python tools/validate_mpc_plant.py   # models vs MuJoCo, per contact mode
+.venv/bin/python tools/validate_terrain_map.py # terrain map vs the configured geometry
 .venv/bin/python tools/run_headless.py all     # balance, drive, transition, push, stairs scenarios
 .venv/bin/python tools/run_headless.py stairs --mode 4wd --speed 0.4 --seed 3   # one reproducible stair run
+.venv/bin/python tools/run_headless.py terrain --sweep   # success rates over seeds, speeds, start modes
+.venv/bin/python tools/plan_step.py --height 0.10        # print a step plan and replay it
 ```
 
 ## Running
@@ -66,7 +70,7 @@ To replay a scripted drive in the viewer (for example the stair traverse
 verified headless) without a gamepad, or overriding it:
 
 ```bash
-.venv/bin/python tribot_sim.py --drive 0.4 --drive-for 12   # 0.4 m/s from t=1 s for 12 s
+.venv/bin/python tribot_sim.py --drive 0.4 --drive-for 30   # 0.4 m/s from t=1 s for 30 s
 ```
 
 Press R to reset; the scripted drive replays from the reset. `--seed N`

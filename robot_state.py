@@ -75,6 +75,11 @@ class RobotState:
     terrain_step_distance: float = float('inf')
     terrain_step_height: float = 0.0
     ground_clearance: float = 0.0     # hub axis height above local ground
+    # Raw probe samples: ground height at `terrain_offsets` metres ahead of
+    # the hub, relative to the ground under the hub (None before the
+    # first reading).
+    terrain_offsets: object = None
+    terrain_heights: object = None
 
 
 # ---------------------------------------------------------------------------
