@@ -28,12 +28,14 @@ terrain probe ─► TerrainMap (ground profile, risers and drops, hub located o
 | `controllers/mpc_qp.py` | Sparse QP with a fixed sparsity pattern, one model per stage, soft contact rows; solved by OSQP with warm start |
 | `controllers/terrain_map.py` | Ground profile from the probe scans; hub position located against the terrain |
 | `controllers/step_planner.py` | `StepPlanner` (statically balanced step plans) and `ManoeuvreExecutor` (runs them on what the robot does) |
+| `controllers/mass_estimator.py` | Body mass scale from the hub torque; the model, its equilibria and the step plans follow it |
 | `controllers/triplet_planner.py` | Event layer: per-side hub references, 4WD/2WD transitions, emergency flip; also the older hand-written step manoeuvres (`stair_strategy = 'legacy'`) |
 | `controllers/mpc_plant.py` | The original flat-ground model with two modes; kept as the regression reference and used while a flip runs |
-| `tools/run_headless.py` | Scripted scenarios without the viewer (flat, stairs, curbs, ramps); `--sweep` for success rates; `--friction`, `--mass-scale` to perturb the simulated plant only |
-| `tools/validate_mpc_plant.py` | Both models against MuJoCo, per contact mode |
+| `tools/run_headless.py` | Scripted scenarios without the viewer (flat, stairs, curbs, ramps, the mixed course); `--sweep` for success rates; `--friction`, `--mass-scale` to perturb the simulated plant only |
+| `tools/validate_mpc_plant.py` | Both models against MuJoCo, per contact mode, and with the body mass scaled |
 | `tools/validate_terrain_map.py` | The terrain map against the configured geometry |
-| `tools/plan_step.py` | Print a step plan and replay it in the simulator |
+| `tools/plan_step.py` | Print a step plan and replay it in the simulator; fails unless the replay stays on the plan |
+| `tribot_sim.py --terrain NAME` | The viewer on any of the demo terrains (see `docs/DEPLOYMENT.md`) |
 | `robot.py` (`_probe_terrain`) | Forward-looking terrain probe (ToF model): ground height every centimetre up to 0.8 m ahead of the hub |
 
 ## Models
@@ -107,6 +109,28 @@ spikes to about 2 ms.
   input carries the weight.
 - **Contact rows.** Normal force and friction from the model replace the
   old 4WD tipping rule.
+- **Edge guard.** While the robot balances on one wheel per side next to
+  a mapped edge, soft rows on the wheel position keep the contact on its
+  tread and the rim off a riser. They only forbid going further, they
+  never push. For the edge the robot has just stepped, the bound comes
+  from the step itself (where the wheel landed, known from the stance and
+  the geometry), not from the map, whose hub position is 1 to 2 cm off
+  right after a step. Position rows are scaled (`edge_guard_gain`) so
+  that a centimetre past the bound weighs like a newton of contact-force
+  violation; unscaled they have no effect. No emergency flip is started
+  within 6 cm of such a bound.
+- **Acceleration limit.** The speed reference approaches the command at
+  `accel_limit` (1 m/s²), and more gently with an edge close behind: a
+  balancing base first rolls backward to lean forward, by a distance that
+  grows with the acceleration. A step to 1.0 m/s from rest rolled the
+  wheel 3 cm back, off the tread it had just landed on.
+- **Body mass estimate** (`mass_estimator.py`). The body hangs on the hub
+  joint, so its pitch equation contains only the body, the hub's motion
+  and the joint torques. The scale κ on the configured body mass and
+  inertia is the least-squares ratio of the measured side to the modelled
+  side. It is learned only from slow, smooth motion with the body leaning
+  (the first phase of a step leans it 18°), and the model follows it in
+  steps of 2.5%.
 
 While a flip or one of the legacy step manoeuvres runs, the frozen
 flat-ground model is used as before (they are tuned against it).
@@ -142,15 +166,22 @@ wheel in front of and above the hub:
 
 | Phase | Mode | What happens (10 cm riser) |
 |-------|------|----------------------------|
-| SWEEP | `S` on A | The cluster rotates forward until B rests on the tread (leg +31°). The body leans back 18° to keep the centre of mass over A. 1.1 s |
+| SWEEP | `S` on A | The cluster rotates forward until B rests on the tread (leg +31°). The body leans back 18° to keep the centre of mass over A. 0.5 s (1.1 s the first time, see Mass below) |
 | TRANSFER | `D`, A + B | Cluster locked on two wheels. The body leans forward from −18° to +36° until the weight is nearly all on B. 1.9 s |
-| RISE | `S` on B | The cluster rotates on, lifting the hub over B (leg −89° to 0°); the body comes back upright. 3.1 s |
+| RISE | `S` on B | The cluster rotates on, lifting the hub over B (leg −89° to 0°); the body comes back upright. 1.5 s |
 
 The robot ends in a normal 2WD stance one wheel on, on the tread. Going
 down is the same sequence with the same code: the cluster rotates forward
 until B rests on the lower ground, the weight moves onto B, and the hub
 comes down over it. Almost all the work is done by the hub motors (peak
-4 Nm of the 7 Nm available); the drive torque stays under 0.1 Nm.
+4 Nm of the 7 Nm available); the planned drive torque is zero, and the
+tracker uses under 0.1 Nm.
+
+The plan is 4.0 s long and a step takes about 4.7 s in the simulator
+(landing detection, the rest test before the rise, and the phase clock
+waiting on lag add the difference). The sweep and the rise are planned at
+1.0 rad/s (`plan_rate_sweep`, `plan_rate_rise`), the transfer at 0.5 rad/s
+(`plan_rate`).
 
 Where the stance wheel stands is decided by two geometric conditions:
 
@@ -167,14 +198,31 @@ Where the stance wheel stands is decided by two geometric conditions:
 |-------|-------------------------------------------|
 | 5 cm | 1.0 to 12.4 cm |
 | 10 cm | 5.2 to 10.4 cm |
-| 15 cm | 5.3 to 6.6 cm |
+| 12 cm | 5.8 to 9.2 cm: geometrically possible, but see below |
+| 15 cm | 5.3 to 6.6 cm: geometrically possible, but see below |
 | 17 cm | 4.0 to 4.2 cm: reported infeasible |
+
+Steps are only taken for risers and drops of 3 to 10 cm
+(`plan_min_height`, `plan_max_height`); in front of anything taller the
+robot stops (10 cm short of a drop) and does not try. The geometry would
+allow more, the weight transfer does not: the taller the riser, the
+steeper the double stance and the more easily the landed wheel comes off
+its tread while it still carries no load. A single replay follows its
+plan up to 12 cm in both directions, but over 30 runs a 12 cm curb is
+climbed 23 times and in 6 of the others the robot scrambles over and
+races off out of control. From 13 cm the wheel slides off every time.
 
 What the executor decides from the robot, not from the plan:
 
 - **Stance.** It drives to a stance inside the allowed range (edge
   position from the terrain map) and waits there at rest before starting.
-  A wheel that already stands in range after the previous step stays put.
+  Climbing, it stands close enough for B to land 4 cm on to the tread
+  (`plan_land_prefer`) where the range allows: at the far end of the
+  range B lands 2 cm past the nose, and a centimetre of map error leaves
+  it on the very edge. The approach brakes for the stance point allowing
+  for the base's response lag, and adds integral action on the stance
+  error (the balancing base otherwise rests 1 to 2 cm short of its target
+  and waits there, once for 20 s).
 - **Landing.** SWEEP ends when the leg has come to rest near the planned
   touch angle; the angle it rests at fixes the locked leg angle of the
   double stance, which measures the real riser.
@@ -183,84 +231,158 @@ What the executor decides from the robot, not from the plan:
   tread.
 - **Clock.** A phase's clock waits while the robot lags its reference and
   jumps ahead when it leads.
+- **Mass.** Between phases the model takes the latest body mass estimate
+  and the phases still to come are planned again. The lean at which the
+  transfer ends is what depends on it: a body 10% heavier balances over B
+  about 3° earlier, against a margin of 1.4°.
+- **After the step.** The edge just stepped is remembered: it is never
+  taken for the next one (the wheel stands only centimetres past it, and
+  the map position jitters by the 1 cm ray spacing), and the wheel is
+  kept from rolling back past it until it is 25 cm clear.
 
-One thing the plan does not model: B lands unloaded, because the robot is
-balanced on A, so the weight transfer starts with the contacts rolling
-back 2 to 3 cm under the body before the hub torque can turn it. That is
-left to the tracking MPC, and it is why B should not land too close to
-the nose.
+### What limits the speed of a step
+
+Measured over 80 runs each (four scenarios, both start modes, 0.4 m/s):
+
+| Sweep / transfer / rise rate (rad/s) | Step time | Successes of 80 |
+|---|---|---|
+| 0.5 / 0.5 / 0.5 (before) | 7.1 s | 79 |
+| 1.0 / 0.5 / 1.0 (default) | 4.7 s | 80 |
+| 1.5 / 0.5 / 1.5 | 3.9 s | 77 |
+| 0.75 / 0.75 / 0.75 | 5.0 s | 37 |
+| 1.5 / 0.75 / 1.5 | 3.3 s | 75 |
+
+The sweep and the rise tolerate being run faster. The transfer does not,
+and the reason is physical, not a tuning matter. B lands with no load on
+it (the robot is balanced on A), and A ends with none. In between, the
+hub torque that leans the body reacts on the cluster and lifts whichever
+wheel is light, so the body can only be accelerated as fast as gravity
+brings its weight over. An optimiser confirms it
+(`plan_dynamic`, `StepPlanner._phase_D_dynamic`: time-optimal transfer by
+trapezoidal collocation with IPOPT on the double-support dynamics, using
+the drive wheels to shift the base by up to 1.5 cm): the shortest transfer
+that keeps 1 N on both wheels takes 1.5 s, against 1.9 s for the static
+one, and there is no solution at all that keeps 2 N or more on both
+throughout. The model's contact forces are only good to about 2 N, and
+the optimised transfer, replayed, loses the landed wheel on climbs. It is
+therefore off by default. A faster step needs a different manoeuvre (land
+with the hub pressing the wheel down, or go from one phase into the next
+without stopping), not a faster version of this one.
+
+The same weakness is behind the one fall traced at the default settings
+and behind the heavier body failing on stairs: the landed wheel lifts off
+again half a second into the transfer. `plan_lift_angle_deg` enables
+detecting that from the leg angle and landing the wheel again; it is off,
+because at 3° it rescued two runs and broke one of five tried.
 
 ## Results
 
-All from `tools/run_headless.py <scenario> --sweep`: sensor noise on, seeds
-0 to 9 unless noted, approach speeds 0.2 / 0.4 / 1.0 m/s, 2WD and 4WD
-starts. A run succeeds when the robot has not fallen (80° of pitch, or
-past the controller's own tilt cut-off) and stands where the scenario
-ends. The configured staircase is two 10 cm risers with 20 cm treads.
+All from `tools/run_headless.py <scenario> --sweep`: sensor noise on,
+approach speeds 0.2 / 0.4 / 1.0 m/s, 2WD and 4WD starts. A run succeeds
+when the robot has not fallen (80° of pitch, or past the controller's own
+tilt cut-off), stands where the scenario ends, and has not run away
+(travelled further than the commanded speed allows). The configured
+staircase is two 10 cm risers with 20 cm treads.
 
-### Steps: planned against legacy
+### Steps
 
-Successes out of 10 at 0.2 / 0.4 / 1.0 m/s, 25 December 2026.
+Successes out of 10 at 0.2 / 0.4 / 1.0 m/s, 26 December 2026. "Round 1"
+is the code of 25 December (commit `b81f9e7`) re-run on the same seeds
+with the same scoring.
 
-| Scenario | Start | Legacy | Planned |
-|----------|-------|--------|---------|
-| `stairs` (up two steps, hold the top) | 2WD | 0 / 0 / 0 | 8 / 10 / 10 |
-| | 4WD | 0 / 3 / 0 | 8 / 10 / 10 |
-| `stairs_down` (down two steps) | 2WD | 0 / 0 / 9 | 10 / 10 / 6 |
-| | 4WD | 9 / 9 / 9 | 10 / 10 / 10 |
-| `stairs_updown` (up, 0.6 m top, down) | 2WD | 0 / 0 / 0 | 7 / 10 / 10 |
-| | 4WD | 0 / 0 / 0 | 9 / 10 / 8 |
-| `curb` 10 cm | 2WD | 0 / 10 / 0 | 9 / 10 / 10 |
-| | 4WD | 0 / 10 / 0 | 8 / 10 / 0 |
-| `rampstairs` (10° ramp, level stretch, stairs) | 2WD | 0 / 0 / 0 | 7 / 8 / 5 |
-| | 4WD | 0 / 0 / 0 | 10 / 2 / 6 |
-| **Total** | | **59 of 300** | **251 of 300** |
-| `curb` 5 cm (seeds 0 to 4, of 30) | both | 0 | 26 |
-| `curb` 15 cm (seeds 0 to 4, of 30) | both | 0 | 24 |
+| Scenario | Start | Round 1, seeds 0 to 9 | Now, seeds 0 to 9 | Now, seeds 10 to 19 |
+|----------|-------|-----------------------|-------------------|---------------------|
+| `stairs` (up two steps, hold the top) | 2WD | 8 / 10 / 10 | 10 / 10 / 10 | 10 / 10 / 10 |
+| | 4WD | 8 / 10 / 10 | 10 / 10 / 10 | 10 / 9 / 9 |
+| `stairs_down` (down two steps) | 2WD | 10 / 10 / 6 | 10 / 10 / 10 | 10 / 10 / 10 |
+| | 4WD | 10 / 10 / 10 | 10 / 10 / 10 | 10 / 10 / 10 |
+| `stairs_updown` (up, 0.6 m top, down) | 2WD | 7 / 10 / 10 | 10 / 10 / 10 | 10 / 9 / 10 |
+| | 4WD | 9 / 10 / 8 | 10 / 10 / 10 | 10 / 9 / 9 |
+| `curb` 10 cm (up, 2 m top, down) | 2WD | 9 / 10 / 10 | 10 / 10 / 10 | 10 / 10 / 10 |
+| | 4WD | 8 / 10 / 0 | 10 / 9 / 9 | 10 / 10 / 10 |
+| `rampstairs` (10° ramp, level stretch, stairs) | 2WD | 7 / 8 / 5 | 9 / 10 / 8 | 10 / 10 / 10 |
+| | 4WD | 10 / 2 / 6 | 10 / 10 / 10 | 10 / 10 / 9 |
+| **Total** | | **251 of 300**, 39 falls | **295 of 300**, 5 falls | **294 of 300**, 6 falls |
 
-Planned stairs: 56 of 60, with 2 falls (4WD start at 0.2 m/s) and 2 runs
-that needed more than the 32 s allowed. The `rampstairs` 4WD row was
-measured after the level-ground rule below was added; the other 4WD rows
-were re-checked with it on seeds 0 to 4 and match (stairs 15 of 15, curb
-9 of 15, up and down 14 of 15). Where the planned strategy still fails:
+Over the 20 seeds: stairs 118 of 120 (2 falls), stairs down 120 of 120,
+up and down 117 of 120, curb 118 of 120, ramp into stairs 116 of 120;
+589 of 600. A step takes 5.0 s on average in these runs (first sweep of
+a run at the slow rate), against 7.0 s in round 1.
 
-- **A drop reached at speed.** `curb` from a 4WD start at 1.0 m/s climbs
-  the curb, then falls at the drop at the far end of the plateau (0 of
-  10); `stairs_down` from a 2WD start at 1.0 m/s falls 4 times in 10.
-- **Ramp into stairs**: 38 of 60. From a 4WD start the robot used to shift
-  to 2WD on the ramp crest and fall there (0 of 30); the shift now waits
-  for level ground, and the failures that remain are on the steps
-  themselves, mostly the second one.
-- **15 cm risers**: 24 of 30. The allowed stance is 1.3 cm wide and the
-  new wheel lands under 3 cm past the nose.
+| Other heights and the course | Round 1 | Now |
+|---|---|---|
+| `curb` 5 cm (seeds 0 to 4, of 30) | 26 | 29 |
+| `curb` 12 cm (seeds 0 to 4, of 30), with the height limit raised to allow it | 11 | 23, and 6 runaways |
+| `course` (ramp, curb up and down, two steps up and two down; seeds 0 to 4, of 30) | not available | 25 |
+
+The course is six steps and a ramp in one run: 2WD start 5 / 5 / 4 of 5,
+4WD start 4 / 5 / 2 of 5.
+
+What changed since round 1, each measured on a 100-run subset (seeds 0 to
+4, 0.4 and 1.0 m/s; round 1 scores 79):
+
+- **The edge just stepped is never taken for the next one**, and the
+  speed reference is acceleration limited: 89. Before, the executor
+  could pick the riser it had just climbed as its next step (the wheel
+  stands centimetres past it and the map position jitters), set its
+  stance 13 cm backward and roll off: that was the "second step after a
+  ramp". And a 1.0 m/s command from rest on a tread rolled the wheel back
+  off it: that, not the drop at the far end, was the curb failing from a
+  4WD start at 1.0 m/s.
+- **Landing 4 cm on to the tread** where the stance range allows: 93.
+- **Edge guard**: 95. It is what fixed the drops reached at speed.
+- **The rest** (stance approach with integral action and braking that
+  allows for the base's lag, the guard taking the stepped edge from the
+  step geometry instead of the map, a gentler start next to an edge, no
+  flip on an edge, the mass estimate): 100.
+
+Where it still fails: 11 falls in 600 runs (7 from a 4WD start, 10 of
+them at 0.4 or 1.0 m/s), and 5 of 30 on the course. The one failure
+traced (curb, 4WD start, seed 7) is the landed wheel lifting off again
+early in the weight transfer.
 
 ### Flat ground and ramps
 
-Flat scenarios (balance, drive, transition, pushes, flip) are unchanged
-from before the terrain-aware prediction: 120 of 120 over five seeds,
-same peak pitch and position error.
+Flat scenarios (balance, drive, transition, pushes, flip): 120 of 120
+over five seeds, as before.
 
-Ramps: 30 of 30 runs before and after, at 10° and at 15°. What changed is
-the tracking, 10° ramp, 0.4 m/s:
+Ramps: 30 of 30 at 10° and at 15°, as before. Tracking on the 10° ramp
+at 0.4 m/s is unchanged from round 1: after a 2 s hold mid-slope the
+position error is 0.2 cm in 4WD and 4.0 cm in 2WD (8.4 cm and 18.5 cm
+with the old flat-ground prediction).
 
-| | Old prediction | Terrain-aware prediction |
-|---|---|---|
-| 4WD: position error after a 2 s hold mid-slope | 8.4 cm (rolled back) | 0.2 cm |
-| 4WD: rms position error over the run | 7.0 cm | 4.1 cm |
-| 2WD: position error after a 2 s hold mid-slope | 18.5 cm | 4.1 cm |
-| 2WD: rms position error over the run | 10.9 cm | 8.1 cm |
+### Wrong plant (0.4 m/s, seeds 0 to 4, both start modes)
 
-### Wrong plant (planned steps, 0.4 m/s, 20 runs each)
+The simulated plant is changed; the controller keeps its configuration.
 
-The simulated plant is changed; the controller keeps its model.
+| Change | Stairs (of 10), round 1 | Stairs, now | Curb (of 10), round 1 | Curb, now |
+|--------|------|------|------|------|
+| Body 10% lighter | 0 | 10 | 2 | 10 |
+| Body 10% heavier | 1 | 3 | 10 | 10 |
+| Friction 0.5 (modelled 0.7) | 10 | 10 | 10 | 10 |
+| Friction 1.0 | 10 | 10 | 10 | 10 |
+| Probe noise 3 mm rms | 10 | 9 | 10 | 10 |
 
-| Change | Stairs (of 10) | Curb (of 10) |
-|--------|----------------|--------------|
-| Friction 0.5 (modelled 0.7) | 10 | 10 |
-| Friction 1.0 | 10 | 10 |
-| Probe noise 3 mm rms | 10 | 10 |
-| Body 10% heavier | 1 | 10 |
-| Body 10% lighter | 0 | 6 |
+(The round 1 friction and noise rows are taken from its own document;
+the mass rows were re-run with the current scoring.) The mass
+estimate reads 0.90 and 1.10 for the two bodies by the end of the first
+weight transfer, and within 2 to 3% of that by the end of the first
+sweep. The lighter body is solved. The heavier one is not, on stairs:
+with the right mass in the model the landed wheel still lifts off early
+in the transfer, the same failure as above, and far more often than at
+the nominal mass.
+
+### What the checks got wrong in round 1
+
+- **15 cm risers never worked.** Round 1 reported 24 of 30 on a 15 cm
+  curb. In those runs the robot got over the edge and then raced off out
+  of control (41 m in 20 s at a 0.2 m/s command); the curb scenario only
+  asked whether it had been on top. Runs like that now count as failures
+  (`RAN`), and `tools/plan_step.py` fails a replay that reaches the far
+  side without staying within 6° and 6 cm of its plan (the 15 cm replay
+  "completed" 22° and 85 cm off it).
+- **Single runs mislead.** Faster phase rates passed the seeds they
+  were first tried on and then lost between 4% and 54% of 80 runs.
 
 ### What the baseline showed about the old step logic
 
@@ -278,8 +400,8 @@ The simulated plant is changed; the controller keeps its model.
 - An earlier version of this document reported 32 of 32 traverses in 4WD
   on 5 cm risers (September 2026). That does not reproduce: the legacy
   logic gives 0 of 60 on `stairs --height 0.05`, ending stuck on the
-  stair nose with the wheels spinning.
-
+  stair nose with the wheels spinning. On the terrain set above it
+  scores 59 of 300.
 
 ## Event layer (`triplet_planner.py`)
 
@@ -317,33 +439,43 @@ convention: `left = u_d/2 − corr`, `right = u_d/2 + corr`.
 
 ## Limits and open points
 
-- **Speed.** A planned step takes about 7 s; a two-step staircase up and
-  down takes about 50 s. The plan is statically balanced on purpose. A
-  dynamic plan (trajectory optimisation over the same model, started from
-  this one) is the way to make it faster; it is not implemented.
-- **Mass error.** The plan's leans and torques come from the model. A
-  body 10% off its modelled mass breaks the staircase (see the table);
-  there is no load estimate and no integral action yet.
+- **Speed.** A step takes about 4.7 s (7.1 s before); the mixed course
+  (ramp, curb up and down, two steps up and two down, 7.5 m) takes about
+  60 s at a 0.4 m/s command. The weight transfer sets the floor, see
+  "What limits the speed of a step".
+- **Riser height: 3 to 10 cm**, up and down. Taller edges are not
+  attempted: the robot stops in front. An earlier version of this
+  document said 15 cm worked most of the time. It did not: those runs got
+  over the edge and then ran away out of control, which the scoring then
+  counted as a pass (see Results). 12 cm works 23 times in 30.
 - **The start of the weight transfer** is not planned (the new wheel lands
-  unloaded). Attempts to handle it explicitly (landing detection from the
-  leg stopping, a hub torque cap that follows the leg, a slower transfer)
-  helped climbing slightly and broke descents, and were dropped.
-- **Riser height.** 15 cm works most of the time; 17 cm leaves 2 mm
-  between the plate limit and the landing limit and is reported
-  infeasible. That is geometry: a plate that does not protrude past the
-  wheel centres, or a larger cluster, would move the limit.
-- **Drops reached at 1.0 m/s** and **the second step after a ramp** fail
-  more often than the rest (see Results).
+  unloaded). The landed wheel lifting off again there is the failure
+  behind the one fall traced at nominal mass and behind the heavier body
+  failing on stairs.
+- **Mass.** The estimate is right for a body 10% lighter or heavier, and
+  the lighter body then climbs like the nominal one; the heavier one
+  still fails 7 times in 10 on stairs (see Results). The estimate reads
+  2 to 3% high while the leg sweeps (ignored inside a 3.5% deadband) and
+  is not learned while driving. Until it has been measured once, the
+  first sweep runs at the slow rate.
+- **Map position after a step** is 1 to 2 cm off until the next edge
+  comes into view (dead reckoning through the step), and it jitters by
+  the 1 cm ray spacing. The stance approach and the edge guard are built
+  to tolerate that; a 1 cm stance window would not be.
+- **A robot that has fallen back off a step** on to two wheels per side
+  is not recovered: the event layer still believes it is in 2WD.
 - **Planar only.** A curb approached at an angle, or anything that rolls
   the robot, is outside the model.
 - **Steps on a slope** are not planned; steps on a level stretch after a
   ramp are.
-- **Plan time.** 0.1 to 0.6 s per riser height depending on machine load
-  (cached per 5 mm), which the simulation does not charge for.
+- **Plan time.** 0.1 to 0.6 s per riser height and mass bin depending on
+  machine load (cached), about 1 s more with `plan_dynamic`; the
+  simulation does not charge for it.
 - **The legacy step code is still in the tree.** `stair_strategy`
   defaults to `'planned'`; `--set mpc.stair_strategy=legacy` selects the
-  old manoeuvres for comparison. Removing them and their override flags
-  is the remaining cleanup.
+  old manoeuvres for comparison. The acceleration limit, the edge guard
+  and the mass estimate apply to the planned strategy only, so the
+  legacy baseline is unchanged.
 - No EKF, and no embedded code generation.
 
 ## Tuning knobs (`config.py`, `MPCConfig`)
@@ -354,9 +486,17 @@ pitch correction onto the wheels. `theta_soft_limit` bounds the lean the
 MPC will plan. `ltv_enabled`, `slope_enabled`, `contact_rows` switch the
 time-varying prediction, the slope model and the contact rows.
 
-Planned steps: `plan_rate` (phase speed), `plan_plate_offset`,
-`plan_plate_margin`, `plan_land_margin` (where to stand),
+Planned steps: `plan_rate`, `plan_rate_sweep`, `plan_rate_transfer`,
+`plan_rate_rise` (phase speeds), `plan_plate_offset`, `plan_plate_margin`,
+`plan_land_margin`, `plan_land_prefer` (where to stand),
 `plan_lean_margin` (where the weight transfer stops), `plan_q_position`,
 `plan_q_velocity` (how firmly the stance wheel is held),
-`plan_lag_tolerance` (phase clock), `plan_max_height`,
-`plan_level_tolerance_deg`.
+`plan_lag_tolerance` (phase clock), `plan_approach_ki`, `plan_brake_lag`
+(stance approach), `plan_min_height`, `plan_max_height`,
+`plan_level_tolerance_deg`, `plan_normal_min` (load kept on both wheels
+in the double stance), `plan_lift_angle_deg` (re-landing, off),
+`plan_dynamic` and `plan_dyn_*` (optimised transfer, off).
+
+Around steps: `edge_guard`, `edge_guard_reach`, `edge_guard_margin`,
+`edge_guard_clearance`, `edge_guard_gain`, `edge_guard_full_accel`;
+`accel_limit`; `mass_estimate`, `mass_bin`, `mass_deadband`.

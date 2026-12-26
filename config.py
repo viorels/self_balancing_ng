@@ -167,12 +167,35 @@ class MPCConfig:
                                        # 'legacy': the hand-written step
                                        #   manoeuvres further down
     plan_min_height: float = 0.03      # m — smaller edges are driven over
-    plan_max_height: float = 0.16      # m — taller ones are not attempted
+    plan_max_height: float = 0.105     # m — risers and drops over 10 cm are not
+                                       #     stepped (the robot stops in front).
+                                       #     At 12 cm the step works 23 times in
+                                       #     30 and the other runs race off out
+                                       #     of control; from 13 cm the landed
+                                       #     wheel slides off in the transfer
     plan_plate_offset: float = 0.0111  # m — cluster plate edge beyond the line
                                        #     between two wheel centres
     plan_plate_margin: float = 0.005   # m — clearance kept to the stair nose
     plan_land_margin: float = 0.02     # m — wheel contact past the nose
+    plan_land_prefer: float = 0.04     # m — landing aimed at when the stance
+                                       #     can still be chosen (approach)
     plan_rate: float = 0.5             # rad/s — mean rate of a plan phase
+    # Dynamic weight transfer: the transfer phase is optimised on the model
+    # for the shortest duration that keeps both wheels loaded (CasADi +
+    # IPOPT, about 1 s per riser height, cached), using the drive wheels
+    # to shift the base.  The statically balanced phase is the fallback.
+    plan_dynamic: bool = False
+    plan_dyn_normal_min: float = 1.0   # N kept on each wheel inside the phase
+    plan_dyn_travel: float = 0.015     # m the base may move during it
+    plan_dyn_drive_frac: float = 0.5   # share of the drive torque it may plan
+    plan_dyn_hub_frac: float = 0.9     # ... and of the hub torque
+    # Per-phase rates (rad/s); 0 = use plan_rate
+    plan_rate_sweep: float = 1.0       # leg angle, stance wheel (the first
+                                       #   sweep runs at plan_rate, until
+                                       #   the body mass has been measured)
+    plan_rate_transfer: float = 0.0    # body pitch, both wheels down: at
+                                       #   0.75 the steps fail (37 of 80)
+    plan_rate_rise: float = 1.0        # leg angle, landed wheel
     plan_phase_min: float = 0.4        # s
     plan_lean_margin: float = -0.025   # rad — where the weight transfer stops
                                        #       relative to "all weight on the
@@ -183,8 +206,48 @@ class MPCConfig:
     plan_q_velocity: float = 10.0      # (the wheel must stay where it stands)
     plan_approach_speed: float = 0.1   # m/s — slowest approach to the stance
     plan_settle_time: float = 0.25     # s at rest at the stance before starting
+    plan_approach_ki: float = 1.0      # 1/s — integral gain on the stance error
+    plan_normal_min: float = 0.5       # N kept on each wheel of the double stance
+                                       #     by the tracker (soft).  Raising it
+                                       #     to the model's force error (2 to
+                                       #     3 N) stalls the transfer: the
+                                       #     landed wheel starts with no load
+    plan_lift_angle_deg: float = 0.0   # deg the cluster turns back in the double
+                                       #     stance before it counts as lost and
+                                       #     the wheel is landed again (0 = off;
+                                       #     experimental: at 3 deg it rescued two
+                                       #     runs and broke one of five tried)
+    plan_brake_lag: float = 0.3        # s — response lag allowed for when braking
+                                       #     for the stance point
     plan_lag_tolerance: float = 0.12   # rad — the plan's clock waits beyond this
     plan_cooldown: float = 0.3         # s after a step before the next
+    # Body mass estimate (controllers/mass_estimator.py): the scale on the
+    # configured body mass and inertia is read from the hub torque and the
+    # terrain-aware model, its equilibria and the step plans follow it.
+    mass_estimate: bool = True
+    mass_bin: float = 0.025            # the model follows in steps of this
+    mass_deadband: float = 0.035       # ... once the estimate is this far off
+                                       #     (it reads 2 to 3% high while the
+                                       #     leg sweeps)
+    # Speed reference: the commanded speed is approached at this
+    # acceleration (0 = at once).  A step to 1 m/s from rest makes the base
+    # roll back 3 cm to throw the body forward, which is off the tread when
+    # the wheel has just landed on one.  Slowing down is not limited.
+    accel_limit: float = 1.0           # m/s²
+    # Edge guard: while balancing on one wheel per side next to a mapped
+    # edge, the wheel may not roll off the tread or into a riser (soft
+    # position rows in the QP, from the terrain map).
+    edge_guard: bool = True
+    edge_guard_reach: float = 0.20     # m — edges nearer than this count
+    edge_guard_margin: float = 0.005   # m — contact kept this far on the tread
+    edge_guard_clearance: float = 0.005  # m — rim kept this far from a riser
+    # In front of a drop the guard holds the wheel at the nearest stance a
+    # step down can start from (plan_land_margin plus the stance tolerance):
+    # closer than that the robot can neither step nor back away.
+    edge_guard_full_accel: float = 0.08  # m of room at which accel_limit applies
+                                       # in full (less room: gentler start)
+    edge_guard_gain: float = 100.0     # row scale: weight of 1 m past the bound
+                                       # against 1 N of contact-force violation
     plan_level_tolerance_deg: float = 2.0  # ground flatter than this counts
                                        # as level (the 4WD -> 2WD shift before
                                        # a step only starts on level ground)
@@ -305,7 +368,7 @@ class GamepadConfig:
 @dataclass
 class TerrainConfig:
     """Terrain type and stair geometry."""
-    # 'flat', 'heightfield', 'box_stairs', 'ramp' or 'ramp_stairs'
+    # 'flat', 'heightfield', 'box_stairs', 'ramp', 'ramp_stairs' or 'course'
     terrain_type: str = 'box_stairs'
     ground_friction: float = 0.7
     stair_num_steps: int = 2
@@ -323,6 +386,9 @@ class TerrainConfig:
     ramp_start_x: float = 0.5          # m
     ramp_plateau_length: float = 0.6   # m of level ground at the top
     ramp_descend: bool = True          # mirror ramp down behind the plateau
+    # Course ('course': ramp, curb with a drop behind it, stairs up and down)
+    course_gap: float = 1.0            # m of level ground between features
+    course_curb_length: float = 1.0    # m on top of the curb
     # Forward-looking terrain probe (ToF model, see TribotBalanceBot._probe_terrain)
     probe_rate_hz: int = 50
     probe_range: float = 0.80          # m ahead of the hub, one ray per cm

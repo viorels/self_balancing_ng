@@ -162,8 +162,17 @@ class StepPlanner:
         self.plate_margin = m.plan_plate_margin
         self.land_margin = m.plan_land_margin
         self.rate = m.plan_rate                 # rad/s, mean rate of a phase
+        self.rates = {'SWEEP': m.plan_rate_sweep or m.plan_rate,
+                      'TRANSFER': m.plan_rate_transfer or m.plan_rate,
+                      'RISE': m.plan_rate_rise or m.plan_rate}
         self.t_min = m.plan_phase_min
         self.lean_margin = m.plan_lean_margin   # rad past "weight on B"
+        self.dynamic = m.plan_dynamic
+        self.dyn_n_min = m.plan_dyn_normal_min
+        self.dyn_travel = m.plan_dyn_travel
+        self.dyn_ud = m.plan_dyn_drive_frac
+        self.dyn_ut = m.plan_dyn_hub_frac
+        self.last_dynamic = ''      # outcome of the last dynamic phase
         self.mu = config.terrain.ground_friction * m.friction_safety
         self.u_d_max = 2.0 * config.motor.max_torque * (1.0 - m.yaw_reserve)
         self.u_t_max = 2.0 * m.triplet_torque_max * (1.0 - m.leg_reserve)
@@ -216,9 +225,9 @@ class StepPlanner:
     # Plan
     # ------------------------------------------------------------------
 
-    def _phase_S(self, name, lam0, lam1, theta_guess):
+    def _phase_S(self, name, lam0, lam1, theta_guess, rate=None):
         """Single contact: the leg sweeps lam0 -> lam1 along the equilibria."""
-        T = max(self.t_min, abs(lam1 - lam0) / self.rate)
+        T = max(self.t_min, abs(lam1 - lam0) / (rate or self.rates[name]))
         t = np.arange(0.0, T + 1e-9, self.dt_knot)
         z = np.zeros((len(t), NX))
         u = np.zeros((len(t), NU))
@@ -240,7 +249,7 @@ class StepPlanner:
 
     def _phase_D(self, name, lam_lock, theta0, theta1):
         """Double support: the body pitch moves theta0 -> theta1."""
-        T = max(self.t_min, abs(theta1 - theta0) / self.rate)
+        T = max(self.t_min, abs(theta1 - theta0) / self.rates[name])
         t = np.arange(0.0, T + 1e-9, self.dt_knot)
         z = np.zeros((len(t), NX))
         u = np.zeros((len(t), NU))
@@ -256,10 +265,95 @@ class StepPlanner:
         return Phase(name, ContactMode.FOUR_WD, float(t[-1]), t, z, u, f,
                      lam_lock, float(z[-1, 2]))
 
-    def plan(self, h: float, gap: float | None = None) -> StepPlan:
+    def _phase_D_dynamic(self, static: Phase, nodes: int = 40):
+        """
+        Weight transfer optimised on the double-support dynamics: from rest
+        at the lean the sweep ends in to rest at the lean the rise starts
+        from, in the shortest time that keeps `dyn_n_min` on both wheels,
+        the friction cone and the torque limits, with the base free to
+        move `dyn_travel` either way (the drive wheels shift the base to
+        help the body over).  Trapezoidal collocation, solved with IPOPT
+        from the static phase as the first guess.  Returns None when it
+        does not converge.
+        """
+        import casadi as ca
+        D, par, kap = self.D, self.flat_D, self.hp.kappa
+        lam = float(static.z[0, 4])
+        th0, th1 = float(static.z[0, 2]), float(static.z[-1, 2])
+        N = nodes
+        opti = ca.Opti()
+        X = opti.variable(4, N + 1)          # s, s_dot, theta, theta_dot
+        U = opti.variable(2, N + 1)
+        T = opti.variable()
+
+        def full(x):
+            return ca.vertcat(x[0], x[1], x[2], x[3], lam, 0.0)
+
+        def f(x, u):
+            zd = D.F_f(full(x), u, par, kap)
+            return ca.vertcat(zd[0], zd[1], zd[2], zd[3])
+
+        hk = T / N
+        for k in range(N):
+            opti.subject_to(X[:, k + 1] - X[:, k] == 0.5 * hk * (
+                f(X[:, k], U[:, k]) + f(X[:, k + 1], U[:, k + 1])))
+        for k in range(N + 1):
+            F = D.F_forces(full(X[:, k]), U[:, k], par, kap)   # [N_B, T, N_A]
+            n_min = self.dyn_n_min if 0 < k < N else 0.0
+            opti.subject_to(F[0] >= n_min)
+            opti.subject_to(F[2] >= n_min)
+            grip = self.mu * (F[0] + F[2])
+            opti.subject_to(opti.bounded(-grip, F[1], grip))
+            opti.subject_to(opti.bounded(-self.dyn_ud * self.u_d_max, U[0, k],
+                                         self.dyn_ud * self.u_d_max))
+            opti.subject_to(opti.bounded(-self.dyn_ut * self.u_t_max, U[1, k],
+                                         self.dyn_ut * self.u_t_max))
+            opti.subject_to(opti.bounded(-self.dyn_travel, X[0, k],
+                                         self.dyn_travel))
+            opti.subject_to(X[3, k] >= 0.0)          # the lean never reverses
+        opti.subject_to(X[:, 0] == ca.vertcat(0.0, 0.0, th0, 0.0))
+        opti.subject_to(X[1:, N] == ca.vertcat(0.0, th1, 0.0))
+        opti.subject_to(opti.bounded(0.2, T, 2.0 * static.duration))
+        dU = (U[:, 1:] - U[:, :-1]) / hk
+        opti.minimize(T + 1e-3 * hk * ca.sumsqr(dU)
+                      + 0.05 * hk * ca.sumsqr(U[0, :]))
+        tg = np.linspace(0.0, static.duration, N + 1)
+        zg = np.array([static.sample(t)[0] for t in tg])
+        ug = np.array([static.sample(t)[1] for t in tg])
+        opti.set_initial(X, np.vstack([0 * zg[:, 0], 0 * zg[:, 1],
+                                       zg[:, 2], zg[:, 3]]))
+        opti.set_initial(U, ug.T)
+        opti.set_initial(T, static.duration)
+        opti.solver('ipopt', {'print_time': False},
+                    {'print_level': 0, 'sb': 'yes', 'max_iter': 400,
+                     'tol': 1e-6})
+        try:
+            sol = opti.solve()
+        except RuntimeError:
+            return None
+        Xv, Uv, Tv = (np.array(sol.value(X)), np.array(sol.value(U)),
+                      float(sol.value(T)))
+        # Resample on the plan's knot spacing.
+        tn = np.linspace(0.0, Tv, N + 1)
+        t = np.arange(0.0, Tv + 1e-9, self.dt_knot)
+        z = np.zeros((len(t), NX))
+        for c, row in ((0, 0), (1, 1), (2, 2), (3, 3)):
+            z[:, c] = np.interp(t, tn, Xv[row])
+        z[:, 4] = lam
+        u = np.column_stack([np.interp(t, tn, Uv[0]), np.interp(t, tn, Uv[1])])
+        z[-1] = [Xv[0, -1], 0.0, th1, 0.0, lam, 0.0]
+        f = np.array([D.forces(z[n], u[n], par) for n in range(len(t))])
+        return Phase(static.name, ContactMode.FOUR_WD, float(t[-1]), t, z, u, f,
+                     lam, th1)
+
+    def plan(self, h: float, gap: float | None = None,
+             slow_sweep: bool = False) -> StepPlan:
         """
         Plan for a riser (h > 0) or a drop (h < 0), starting from an
         upright 2WD stance with the stance wheel at `gap` (see geometry()).
+        `slow_sweep` plans the first phase at plan_rate whatever
+        plan_rate_sweep says (used until the body mass is known: the
+        sweep is where it is measured).
         """
         geo = self.geometry(h, gap)
         plan = StepPlan(geo)
@@ -267,12 +361,20 @@ class StepPlanner:
             plan.feasible, plan.reason = False, "too small to need a step"
             return plan
         # SWEEP on the stance wheel A until B touches.
-        sweep = self._phase_S('SWEEP', 0.0, geo.lam_touch, 0.0)
+        sweep = self._phase_S('SWEEP', 0.0, geo.lam_touch, 0.0,
+                              rate=min(self.rate, self.rates['SWEEP'])
+                              if slow_sweep else None)
         # Leg angle seen from B in the double stance (B is the front wheel).
         lam_B = geo.lam_touch - _2PI_3
         z_B, _ = self.S.trim(self.flat_S, lam=lam_B, theta_guess=0.5)
         theta_B = float(z_B[2]) + self.lean_margin
         transfer = self._phase_D('TRANSFER', lam_B, sweep.theta_end, theta_B)
+        if self.dynamic:
+            dyn = self._phase_D_dynamic(transfer)
+            self.last_dynamic = 'no solution, static phase kept' if dyn is None \
+                else f'transfer optimised to {dyn.duration:.2f} s'
+            if dyn is not None:
+                transfer = dyn
         rise = self._phase_S('RISE', lam_B, 0.0, theta_B)
         # The rise starts from the transferred lean, slightly past balance.
         rise.z[0, 2] = theta_B
@@ -342,6 +444,10 @@ class Directive:
     s_max: float | None = None         # ... or forward past this (next riser)
     pitch_limit: float = 0.8
     inhibit_flip: bool = False
+    # --- after a step ---
+    s_floor: float | None = None       # the wheel that landed must not roll
+                                       # back past this (the edge it stepped)
+    taken_x: float | None = None       # map position of that edge
     # --- telemetry ---
     gap: float = 0.0
     height: float = 0.0
@@ -375,7 +481,16 @@ class ManoeuvreExecutor:
         self.lag_tol = m.plan_lag_tolerance
         self.cooldown = m.plan_cooldown
         self.level_tol = math.radians(m.plan_level_tolerance_deg)
+        self.land_extra = max(0.0, m.plan_land_prefer - m.plan_land_margin)
+        self.approach_ki = m.plan_approach_ki
+        self.brake_lag = m.plan_brake_lag
+        self.floor_margin = m.edge_guard_margin
+        self.lift_angle = math.radians(m.plan_lift_angle_deg)
         self._plans = {}
+        # Set by the controller: moves the model to the current body mass
+        # estimate, returns True if it changed.
+        self.rescale = None
+        self.mass_ready = None         # callable: has the mass been measured?
         self.reset()
 
     def reset(self):
@@ -385,13 +500,18 @@ class ManoeuvreExecutor:
         self._settled = 0.0
         self._s_hold = 0.0
         self._hold_at = None
+        self._hold_i = 0.0             # integral of the stance error
         self._lam_lock = 0.0
         self._lam_scale = 1.0
         self._s_max = None
         self._s_max_room = None
         self._touch_ticks = 0
+        self._lam_land = 0.0           # stance wheel's leg angle at landing
+        self._lift_ticks = 0
         self._cool_until = 0.0
-        self._done_edges = []          # map positions of the edges already taken
+        self._taken_x = None           # map position of the edge last stepped
+        self._s_floor = None           # odometry position of that edge, plus
+                                       # the margin the wheel keeps from it
         self.last_plan_ms = 0.0
         self.steps_done = 0
         self.aborts = 0
@@ -399,13 +519,26 @@ class ManoeuvreExecutor:
     # ------------------------------------------------------------------
 
     def _plan_for(self, h):
-        key = round(h / 0.005)
+        hk = round(h / 0.005)
+        # Until the body mass has been measured the sweep runs at the slow
+        # rate: it is the phase that measures it, and a fast one is over
+        # before the estimate is ready for the transfer that needs it.
+        slow = self.mass_ready is not None and not self.mass_ready()
+        key = (hk, round(self.planner.hp.kappa / 0.005), slow)
         if key not in self._plans:
             import time
             t0 = time.perf_counter()
-            self._plans[key] = self.planner.plan(key * 0.005)
+            self._plans[key] = self.planner.plan(hk * 0.005, slow_sweep=slow)
             self.last_plan_ms = (time.perf_counter() - t0) * 1e3
         return self._plans[key]
+
+    def _rescale_plan(self):
+        """Between phases: take the latest body mass estimate into the
+        model and, if it moved, re-plan the phases still to come."""
+        if self.rescale is not None and self.rescale():
+            gap = self.plan.geometry.gap
+            self.plan = self._plan_for(self.plan.geometry.h)
+            self.plan.geometry.gap = gap
 
     def _advance(self, ph, coord, measured, T, scale=1.0):
         """
@@ -432,7 +565,7 @@ class ManoeuvreExecutor:
         u_ref = np.zeros((self.N, NU))
         for k in range(self.N + 1):
             z, u = ph.sample(self._t_phase + k * self.dt)
-            z[0] = s_hold
+            z[0] += s_hold           # plans give s relative to the phase start
             z[4] *= lam_scale
             z[5] *= lam_scale
             z_ref[k] = z
@@ -477,14 +610,41 @@ class ManoeuvreExecutor:
                     if (near and abs(lam_dot) < 0.25) else 0
                 late = self._t_phase >= ph.duration and near
                 if self._touch_ticks >= 6 or (late and self._touch_ticks >= 2):
+                    # The sweep leaned the body 18 deg, which is what the
+                    # mass estimate needs: the lean the transfer ends at
+                    # depends on it.
+                    self._rescale_plan()
                     # The stance the robot actually landed in fixes the
                     # locked leg angle (it measures the real riser).
+                    self._lam_land = lam
+                    self._lift_ticks = 0
                     self._lam_lock = lam - _2PI_3
                     plan_lock = self.plan.phases[1].z[0, 4]
                     self._lam_scale = self._lam_lock / plan_lock
                     self.phase = ExecPhase.TRANSFER
                     self._t_phase = 0.0
             elif self.phase == ExecPhase.TRANSFER:
+                # Both wheels down means the cluster cannot turn.  If the
+                # stance wheel's leg angle falls back from where it landed,
+                # the new wheel has lifted off again (it carries almost
+                # nothing when the transfer starts) and the robot is
+                # balancing on the stance wheel: go back to the end of the
+                # sweep, land again, and start the transfer over.
+                lam_a = self._lam_land + wrap(lam_raw - self._lam_land)
+                self._lift_ticks = self._lift_ticks + 1 \
+                    if lam_a < self._lam_land - self.lift_angle else 0
+                if self.lift_angle > 0.0 and self._lift_ticks >= 5:
+                    sweep = self.plan.phases[0]
+                    self.phase = ExecPhase.SWEEP
+                    self._t_phase = sweep.time_of(4, lam_a)
+                    self._touch_ticks = 0
+                    self.aborts += 1
+                    z_now, _ = sweep.sample(self._t_phase)
+                    d.phase = self.phase
+                    d.mode = sweep.mode
+                    d.lam_branch = z_now[4]
+                    d.z_ref, d.u_ref = self._reference(sweep, self._s_hold)
+                    return d
                 self._advance(ph, 2, theta, T)
                 d.lam_lock = self._lam_lock
                 d.z_ref, d.u_ref = self._reference(ph, self._s_hold)
@@ -492,9 +652,20 @@ class ManoeuvreExecutor:
                 d.z_ref[:, 5] = 0.0
                 if self._t_phase >= ph.duration and abs(v) < 0.05 and \
                         theta >= ph.theta_end - 0.04 and abs(theta_dot) < 0.3:
+                    self._rescale_plan()
                     self.phase = ExecPhase.RISE
                     self._t_phase = 0.0
                     self._s_hold = position
+                    # Where the landed wheel stands relative to the edge is
+                    # known from the stance and the geometry, far better
+                    # than from the map (which dead-reckons through the
+                    # step): past the nose going up, clear of the riser
+                    # face going down.
+                    if geo.h > 0.0:
+                        back = geo.wheel_dx - self.r - geo.gap
+                    else:
+                        back = geo.wheel_dx - geo.gap - self.r
+                    self._s_floor = position - max(0.0, back - self.floor_margin)
                     self._s_max = None if self._s_max_room is None else \
                         position + max(0.0, self._s_max_room)
             else:                                   # RISE
@@ -520,11 +691,30 @@ class ManoeuvreExecutor:
 
         # ---------------- Looking for the next step ----------------
         self.phase = ExecPhase.IDLE
+        if self._s_floor is not None:
+            # Dropped once the wheel is well clear of the edge (or back
+            # behind it, after a fall).
+            if position - self._s_floor > 0.25 or position < self._s_floor - 0.05:
+                self._s_floor = None
+            else:
+                d.s_floor = self._s_floor
+        d.taken_x = self._taken_x
         if v_cmd <= 0.05:
             self._hold_at = None
             self._settled = 0.0
             return d
-        edge = tmap.next_edge(x_map - 0.01, min_step=self.planner.h_min)
+        # The edge just stepped is behind the wheel, but only by the
+        # landing margin (2 to 4 cm), and the map position of the hub
+        # jitters by the 1 cm ray spacing: never take it for the next one
+        # (that set the stance point 13 cm back, off the tread).  It counts
+        # again once the robot is back behind it.
+        x_from = x_map - 0.01
+        if self._taken_x is not None:
+            if x_map < self._taken_x - 0.10:
+                self._taken_x = None
+            else:
+                x_from = max(x_from, self._taken_x + 0.03)
+        edge = tmap.next_edge(x_from, min_step=self.planner.h_min)
         if edge is None:
             self._hold_at = None
             self._settled = 0.0
@@ -543,6 +733,15 @@ class ManoeuvreExecutor:
             # Any stance inside the allowed range will do: a wheel that
             # already stands in it (after the previous step) stays there.
             lo, hi = geo.gap_min + 0.006, geo.gap_max - 0.006
+            if edge.step > 0.0 and hi > lo:
+                # Climbing, the far end of the range lands the new wheel
+                # only the landing margin past the nose, and a centimetre
+                # of map error then leaves it on the very edge: stand
+                # close enough to land plan_land_prefer onto the tread
+                # (but not closer than the middle of the range, where the
+                # plate clearance is the tighter side).
+                hi = min(hi, max(0.5 * (geo.gap_min + geo.gap_max),
+                                 geo.gap_max - self.land_extra))
             gap_goal = min(max(gap_now, lo), hi) if hi > lo else geo.gap
         else:
             gap_goal = max(geo.gap, 0.10)
@@ -550,8 +749,12 @@ class ManoeuvreExecutor:
         d.gap, d.height = gap_now, edge.step
         d.phase = self.phase = ExecPhase.APPROACH if climbable else ExecPhase.HOLD
 
-        # Brake early enough to stop at the stance point.
-        d.v_cap = max(self.v_min, math.sqrt(2.0 * self.brake * max(0.0, ds - 0.03)))
+        # Brake early enough to stop at the stance point.  A balancing base
+        # answers a lower speed command about a third of a second late (it
+        # has to get its wheels ahead of the body first), so the distance
+        # it covers in that time does not count.
+        room = ds - 0.03 - self.brake_lag * max(0.0, v)
+        d.v_cap = max(self.v_min, math.sqrt(2.0 * self.brake * max(0.0, room)))
         if not two_wd:
             # Steps are taken in 2WD: shift down on the way in, once the
             # robot stands on level ground (the transition swings one wheel
@@ -567,9 +770,18 @@ class ManoeuvreExecutor:
             return d
         if ds < 0.12:
             goal = position + ds
-            self._hold_at = goal if self._hold_at is None else \
-                self._hold_at + 0.1 * (goal - self._hold_at)
-            d.hold_at = self._hold_at
+            if self._hold_at is None:
+                self._hold_at, self._hold_i = goal, 0.0
+            else:
+                self._hold_at += 0.1 * (goal - self._hold_at)
+            # The balancing base comes to rest a centimetre or two short of
+            # its target (no integral action in the tracker), which is as
+            # much as the stance tolerance: push the target on by what is
+            # still missing once it stands.
+            if abs(v) < 0.06:
+                self._hold_i = min(0.04, max(-0.04, self._hold_i
+                                             + self.approach_ki * ds * T))
+            d.hold_at = self._hold_at + self._hold_i
         if not climbable:
             return d
 
@@ -593,6 +805,7 @@ class ManoeuvreExecutor:
             self._t_phase = 0.0
             self._s_hold = position
             self._touch_ticks = 0
+            self._taken_x = edge.x
             self._settled = 0.0
             d.phase = self.phase
         return d

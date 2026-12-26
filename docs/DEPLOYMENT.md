@@ -52,6 +52,7 @@ Headless checks (no viewer needed):
 .venv/bin/python tools/run_headless.py all     # balance, drive, transition, push, stairs scenarios
 .venv/bin/python tools/run_headless.py stairs --mode 4wd --speed 0.4 --seed 3   # one reproducible stair run
 .venv/bin/python tools/run_headless.py terrain --sweep   # success rates over seeds, speeds, start modes
+.venv/bin/python tools/run_headless.py course --mode 4wd # ramp, curb and stairs in one run
 .venv/bin/python tools/plan_step.py --height 0.10        # print a step plan and replay it
 ```
 
@@ -75,6 +76,40 @@ verified headless) without a gamepad, or overriding it:
 
 Press R to reset; the scripted drive replays from the reset. `--seed N`
 makes the sensor noise identical to the headless run with the same seed.
+
+### Choosing the terrain
+
+Without `--terrain` the viewer shows the terrain configured in `config.py`
+(`TerrainConfig`). `--terrain` selects one of the demo terrains, the same
+ones the headless scenarios use:
+
+| `--terrain` | What it is |
+|---|---|
+| `flat` | level floor |
+| `stairs` | the configured staircase (two 10 cm risers), a cliff behind the top |
+| `stairs_updown` | up the stairs, 0.6 m across the top, down the other side |
+| `stairs_down` | the robot starts on the top and drives down |
+| `curb` | one riser on to a 2 m plateau, a drop at its end |
+| `ramp` | ramp up, plateau, ramp down |
+| `rampstairs` | ramp up to a plateau, then the stairs |
+| `course` | ramp up and down, a curb with a drop behind it, stairs up and down, in one line (about 7.5 m) |
+
+```bash
+.venv/bin/python tribot_sim.py --terrain course --drive 0.4            # everything in one run, about 60 s
+.venv/bin/python tribot_sim.py --terrain curb --height 0.08 --drive 0.4
+.venv/bin/python tribot_sim.py --terrain ramp --slope 15 --mode 2wd --drive 0.4
+```
+
+- `--height M` sets the riser height of every step (3 to 10 cm is
+  stepped; in front of anything taller the robot stops), `--slope DEG` the
+  ramp angle.
+- `--mode 2wd` starts the robot balancing on one wheel per side; the default
+  is 4WD, and the robot shifts to 2WD by itself before a step.
+- The camera follows the robot (orbit and zoom with the mouse as usual);
+  `--no-follow` leaves it where it is put.
+- The console prints a line whenever a planned step changes phase
+  (`APPROACH`, `SWEEP`, `TRANSFER`, `RISE`).
+- With a gamepad the right stick drives; `--drive` overrides it while active.
 
 ### Optional: MCP simulation server
 

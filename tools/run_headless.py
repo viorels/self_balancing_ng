@@ -20,11 +20,14 @@ Terrain scenarios: stairs         configured box stairs, hold the top
                                   (hold_err: position error when it ends),
                                   plateau, down
                    rampstairs     ramp up to a plateau, then the stairs
+                   course         ramp, curb with a drop behind it, stairs up
+                                  and down, in one line
                    (--mode 4wd|2wd start mode, --speed, --height, --slope)
 Groups:            all (flat + stairs), flat, terrain
 
-A terrain scenario succeeds when the robot has not fallen AND stands where
-the scenario ends (on the top, or back on the floor behind the obstacle).
+A terrain scenario succeeds when the robot has not fallen, stands where the
+scenario ends (on the top, or back on the floor behind the obstacle) and
+has not run away (RAN: further along than the commanded speed allows).
 Exit code 1 if any run fell or missed its goal.
 
 Sweep:
@@ -55,7 +58,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import load_config                          # noqa: E402
 from robot import TribotBalanceBot, _euler_to_mj_quat   # noqa: E402
 from robot_state import DriveMode                       # noqa: E402
-from terrain import post_load_terrain, terrain_profile  # noqa: E402
+from terrain import (apply_preset, post_load_terrain,   # noqa: E402
+                     profile_height, terrain_profile)
 from tribot_sim import _build_scene_xml                 # noqa: E402
 
 
@@ -72,22 +76,13 @@ class Quiet:
 FLAT = ['balance4', 'balance2', 'drive4', 'drive2', 'transition',
         'push4', 'push2', 'flip']
 TERRAIN = ['stairs', 'stairs_updown', 'stairs_down', 'curb',
-           'ramp4', 'ramp2', 'rampstairs']
+           'ramp4', 'ramp2', 'rampstairs', 'course']
 # Scenarios whose start mode follows --mode.
-MODE_ARG = ('stairs', 'stairs_updown', 'stairs_down', 'curb', 'rampstairs')
+MODE_ARG = ('stairs', 'stairs_updown', 'stairs_down', 'curb', 'rampstairs',
+            'course')
 
 
-def ground_at(profile, d):
-    """Ground height of a terrain profile (see terrain_profile) at d."""
-    z = profile[0][1]
-    for (d0, z0), (d1, z1) in zip(profile[:-1], profile[1:]):
-        if d1 - d0 < 1e-9:
-            if d >= d0:
-                z = z1
-            continue
-        if d0 <= d <= d1:
-            return z0 + (z1 - z0) * (d - d0) / (d1 - d0)
-    return z if d >= profile[-1][0] else profile[0][1]
+ground_at = profile_height
 
 
 def setup_terrain(cfg, scenario, height=None, slope=None):
@@ -99,50 +94,33 @@ def setup_terrain(cfg, scenario, height=None, slope=None):
     hold_d    forward distance at which to stop for 2 s (ramps), or None.
     """
     t = cfg.terrain
-    if height is not None:
-        t.stair_step_height = [height, height]
-    if slope is not None:
-        t.ramp_angle_deg = slope
-    spawn_d, goal, hold_d = 0.0, None, None
+    preset = ('flat' if scenario in FLAT else
+              'ramp' if scenario in ('ramp4', 'ramp2') else scenario)
+    try:
+        spawn_d = apply_preset(cfg, preset, height, slope)
+    except ValueError:
+        raise SystemExit(f"unknown scenario '{scenario}'")
+    goal, hold_d = None, None
     stairs_len = t.stair_num_steps * t.stair_step_depth
-    if scenario in FLAT:
-        t.terrain_type = 'flat'
-    elif scenario == 'stairs':
-        t.terrain_type = 'box_stairs'
+    if scenario in ('stairs', 'rampstairs'):
         goal = ('top', None)
     elif scenario == 'curb':
-        t.terrain_type = 'box_stairs'
-        t.stair_num_steps = 1
-        t.stair_top_length = 2.0
-        t.stair_descend = False
         goal = ('over', t.stair_start_x + 0.3)     # got on it and drove on
     elif scenario == 'stairs_updown':
-        t.terrain_type = 'box_stairs'
-        t.stair_top_length = 0.6
-        t.stair_descend = True
         end = t.stair_start_x + 2.0 * stairs_len + t.stair_top_length
         goal = ('floor', end + 0.15)
     elif scenario == 'stairs_down':
-        t.terrain_type = 'box_stairs'
-        t.stair_top_length = 1.0
-        t.stair_descend = True
         top_end = t.stair_start_x + stairs_len + t.stair_top_length
-        spawn_d = top_end - 0.6
         goal = ('floor', top_end + stairs_len + 0.15 - t.stair_step_depth)
     elif scenario in ('ramp4', 'ramp2'):
-        t.terrain_type = 'ramp'
-        t.ramp_descend = True
         run_d = t.ramp_length * math.cos(math.radians(t.ramp_angle_deg))
         hold_d = t.ramp_start_x + 0.5 * run_d
         goal = ('floor', t.ramp_start_x + 2.0 * run_d
                 + t.ramp_plateau_length + 0.15)
-    elif scenario == 'rampstairs':
-        t.terrain_type = 'ramp_stairs'
-        t.stair_top_length = 0.6
-        t.stair_descend = False
-        goal = ('top', None)
-    else:
-        raise SystemExit(f"unknown scenario '{scenario}'")
+    elif scenario == 'course':
+        # Past the last vertex of the profile proper (the one before the
+        # 10 m extension).
+        goal = ('floor', terrain_profile(cfg)[-2][0] + 0.15)
     return spawn_d, goal, hold_d
 
 
@@ -164,6 +142,12 @@ def default_duration(scenario, speed, cfg, base):
             t = cfg.terrain
             return max(base, 14.0 + 10.0 * n + 1.5 * (
                 t.ramp_start_x + t.ramp_length + t.ramp_plateau_length) / v)
+        if scenario == 'course':
+            # Curb up and down, n steps up and n down, and the way between.
+            length = terrain_profile(cfg)[-2][0]
+            return max(base, 14.0 + 10.0 * (2 + 2 * n) + 2.0 * length / v)
+    if scenario == 'course':
+        return max(base, 20.0 + 1.5 * terrain_profile(cfg)[-2][0] / v)
     if scenario == 'stairs':
         return max(base, 14.0)
     if scenario == 'curb':
@@ -299,6 +283,9 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
     n_man = n_flip = 0       # step manoeuvres / emergency flips started
     z_top = max(z for _, z in profile)
     been_over = False        # 'over' goal: stood on the top, d_min along
+    t_past = None            # course: time the far end was passed
+    t_step0 = None           # start of the planned step in progress
+    step_times = []          # durations of the planned steps completed
     prev_phase = (0, 0, 0, 0)
     for i in range(n_steps):
         t = i * dt
@@ -338,6 +325,13 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         if robot.check_fallen() or getattr(ctrl, 'fallen', False):
             fell = True
             break
+        # The course is long: end 2 s after the robot is past it.
+        if scenario == 'course':
+            d_now = -float(data.qpos[0])
+            if d_now >= goal[1] and ground_at(profile, d_now) <= 0.01:
+                t_past = t if t_past is None else t_past
+                if t - t_past >= 2.0:
+                    break
         tel = ctrl.get_telemetry()
         phase = (int(tel.get('step_phase', 0)), int(tel.get('step2_phase', 0)),
                  int(tel.get('flip_phase', 0)), int(tel.get('exec_phase', 0)))
@@ -348,6 +342,12 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         n_man += (phase[1] == 2 and prev_phase[1] != 2)
         n_man += (phase[3] == 2 and prev_phase[3] != 2)
         n_flip += (phase[2] == 2 and prev_phase[2] != 2)
+        # Duration of each planned step: SWEEP start to the end of RISE.
+        if phase[3] == 2 and prev_phase[3] != 2:
+            t_step0 = t
+        if prev_phase[3] == 4 and phase[3] != 4 and t_step0 is not None:
+            step_times.append(t - t_step0)
+            t_step0 = None
         prev_phase = phase
         if verbose and i % max(1, int(round(log_dt / dt))) == 0:
             log.append((t, math.degrees(s.true_pitch), s.position,
@@ -372,16 +372,22 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         reached = been_over
     elif goal is not None and goal[0] == 'floor':
         reached = d_final >= goal[1] and z_ground <= 0.01
+    # Out of control: further along than the commanded speed allows (a
+    # robot that tumbles over an obstacle and races off has not passed).
+    runaway = scenario in TERRAIN and \
+        d_final - spawn_d > speed * max(0.0, ticks * dt - 1.0) + 0.5
     result = {
         'scenario': scenario,
         'fell': fell,
         'reached': bool(reached),
-        'success': bool(reached and not fell),
+        'runaway': bool(runaway),
+        'success': bool(reached and not fell and not runaway),
         'd_final': d_final,
         'z_ground': z_ground,
         'z_gain': float(data.qpos[2]) - z_hub0,
         'n_man': int(n_man),
         'n_flip': int(n_flip),
+        'step_s': float(np.mean(step_times)) if step_times else 0.0,
         'hold_err': float(hold_err),
         't_end': ticks * dt,
         'peak_pitch_deg': math.degrees(peak_pitch),
@@ -490,7 +496,7 @@ def sweep(names, base, seeds, speeds, modes, jobs):
         groups.setdefault((r['scenario'], r['mode'], r['speed']), []).append(r)
     print(f"{'scenario':14s} {'mode':4s} {'v':>4s} {'success':>8s} {'fell':>5s} "
           f"{'miss':>5s} {'peak_pitch':>10s} {'manoeuvres':>10s} {'flips':>5s} "
-          f"{'qp_fails':>8s} {'pos_rms':>7s} {'hold_err':>8s}")
+          f"{'qp_fails':>8s} {'pos_rms':>7s} {'hold_err':>8s} {'step_s':>6s}")
     tot_ok = tot = 0
     for (name, mode, speed), rs in groups.items():
         n = len(rs)
@@ -505,7 +511,8 @@ def sweep(names, base, seeds, speeds, modes, jobs):
               f"{np.mean([r['n_flip'] for r in rs]):5.1f} "
               f"{np.mean([r['solve_fail'] for r in rs]):8.1f} "
               f"{np.mean([r['pos_err_rms'] for r in rs]):7.3f} "
-              f"{np.mean([r['hold_err'] for r in rs]):8.3f}")
+              f"{np.mean([r['hold_err'] for r in rs]):8.3f} "
+              f"{np.mean([r['step_s'] for r in rs if r['step_s'] > 0] or [0.0]):6.1f}")
     print(f"total {tot_ok}/{tot} ({100.0 * tot_ok / max(tot, 1):.0f}%) "
           f"in {time.perf_counter() - t0:.0f} s wall")
     return tot_ok == tot
@@ -568,12 +575,14 @@ def main():
                             verbose=args.verbose))
         ok = res['success']
         ok_all &= ok
-        tag = 'FELL' if res['fell'] else ('OK ' if ok else 'MISS')
+        tag = 'FELL' if res['fell'] else (
+            'OK ' if ok else ('RAN ' if res['runaway'] else 'MISS'))
         extra = ''
         if name in TERRAIN:
             extra = (f"d={res['d_final']:+.2f}m ground={res['z_ground']:.3f}m "
                      f"max_z={res['max_z']:.3f}m "
-                     f"man={res['n_man']} flips={res['n_flip']} ")
+                     f"man={res['n_man']} flips={res['n_flip']} "
+                     f"step={res['step_s']:.1f}s ")
             if name.startswith('ramp') and name != 'rampstairs':
                 extra += f"hold_err={res['hold_err']:.3f}m "
         print(f"[{tag}] {name:10s} t={res['t_end']:.2f}s {extra}"

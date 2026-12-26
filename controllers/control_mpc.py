@@ -8,6 +8,8 @@ Architecture (see docs/MPC_CONTROLLER.md):
   steps    (StepPlanner,     one statically balanced plan per riser or
             ManoeuvreExecutor)  drop, run phase by phase on what the robot
                              actually does (stair_strategy = 'planned')
+  mass     (BodyScaleEstimator)  body mass scale from the hub torque; the
+                             model and the step plans follow it
   planner  (TripletPlanner)  drive-mode transitions, DCM flip trigger,
                              per-side hub joint references
   MPC      (this file)       one constrained QP over the planar model with
@@ -18,6 +20,9 @@ Architecture (see docs/MPC_CONTROLLER.md):
                              in the contact mode in force: one wheel
                              rolling, or two wheels with the leg locked, on
                              the flat or on a slope
+                             Next to a mapped edge, soft rows keep the
+                             grounded wheel on its tread (edge guard), and
+                             the speed reference is acceleration limited
   yaw PI                     differential drive torque, decoupled
   leg PD                     antisymmetric hub torque tracking the planner's
                              per-side references (mode transitions), or
@@ -46,6 +51,7 @@ from robot_state import DriveMode
 
 from .base import BalanceControllerBase, StateReference
 from .hybrid_plant import HybridPlant, discretize_batch
+from .mass_estimator import BodyScaleEstimator
 from .mpc_plant import (
     NX, NU, PITCH_SIGN, ContactMode, PlanarPlant, PlantParams,
     discretize, grounded_wheel_offset, wrap120,
@@ -119,6 +125,28 @@ class MPCBalanceController(BalanceControllerBase):
         self.hub_odom = HubOdometry(config.robot.triplet_radius)
         self._last_scan = None
         self.x_map = 0.0
+        self.edge_guard = m.edge_guard and m.stair_strategy == 'planned'
+        self.guard_reach = m.edge_guard_reach
+        self.guard_margin = m.edge_guard_margin
+        self.guard_clearance = m.edge_guard_clearance
+        self.guard_drop_margin = max(m.edge_guard_margin,
+                                     m.plan_land_margin + 0.006)
+        self.guard_min_step = m.plan_min_height
+        self.guard_gain = m.edge_guard_gain
+        self.plan_n_min = m.plan_normal_min
+        self.guard_full_accel = m.edge_guard_full_accel
+        # (planned strategy only: the legacy manoeuvres stay as they were
+        # tuned, they are the baseline)
+        self.accel_limit = m.accel_limit if m.stair_strategy == 'planned' else 0.0
+        self._v_slew = 0.0
+        self._guard = (None, None)
+        self._guard_prev = (None, None)
+        self.mass_est = None
+        if m.mass_estimate and m.stair_strategy == 'planned':
+            self.mass_est = BodyScaleEstimator(
+                self.params, 1.0 / config.control.control_rate_hz)
+        self.mass_bin = m.mass_bin
+        self.mass_deadband = m.mass_deadband
         self.strategy = m.stair_strategy
         self.executor = None
         self._directive = None
@@ -127,6 +155,9 @@ class MPCBalanceController(BalanceControllerBase):
             self.executor = ManoeuvreExecutor(self.step_planner, config,
                                               int(m.horizon), float(m.dt_pred))
             self.planner.terrain_logic = False
+            self.executor.rescale = self._apply_body_scale
+            if self.mass_est is not None:
+                self.executor.mass_ready = lambda: self.mass_est.ready
 
         # --- Limits ---
         self.tau_drive = config.motor.max_torque
@@ -245,6 +276,12 @@ class MPCBalanceController(BalanceControllerBase):
         self._last_scan = None
         self.x_map = 0.0
         self._directive = None
+        self._guard = self._guard_prev = (None, None)
+        self._v_slew = 0.0
+        if self.mass_est is not None:
+            self.mass_est.reset()
+            self.hp.set_body_scale(1.0)
+            self._trim_cache.clear()
         if self.executor is not None:
             self.executor.reset()
         self.planner.reset()
@@ -325,6 +362,13 @@ class MPCBalanceController(BalanceControllerBase):
             "row_slack":      float(self.qp.last_row_slack),
             "x_map":          float(self.x_map),
             "map_edges":      float(len(self.tmap.landmarks())),
+            "kappa_est":      float(self.mass_est.kappa) if self.mass_est else 1.0,
+            "kappa":          float(self.hp.kappa),
+            "lam_raw":        float(getattr(self, '_lam_raw', 0.0)),
+            "guard_lo":       float(self.z0[0] - self._guard[0])
+                              if self._guard[0] is not None else 0.0,
+            "guard_hi":       float(self._guard[1] - self.z0[0])
+                              if self._guard[1] is not None else 0.0,
         }
         dv = self._directive
         if dv is not None:
@@ -535,7 +579,7 @@ class MPCBalanceController(BalanceControllerBase):
                 comb = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0],
                                  [mu, -1.0, mu], [mu, 1.0, mu]])
                 # A planned weight transfer unloads one wheel on purpose.
-                n_min = 0.5 if planned else self.n_min_double
+                n_min = self.plan_n_min if planned else self.n_min_double
                 low = np.array([n_min, n_min, 0.0, 0.0])
             else:                                  # forces [N, T]
                 comb = np.array([[1.0, 0.0], [mu, -1.0], [mu, 1.0]])
@@ -575,6 +619,68 @@ class MPCBalanceController(BalanceControllerBase):
             self._P_point = pt
         self._lin_point = (None, None)      # the frozen model is stale now
         return models, rows
+
+    def _apply_body_scale(self) -> bool:
+        """
+        Move the model's body mass scale to the current estimate (in steps
+        of mass_bin, once the estimate has left the deadband).  Everything
+        derived from the model is dropped.  Returns True on a change.
+        """
+        est = self.mass_est
+        if est is None or not est.ready:
+            return False
+        if abs(est.kappa - self.hp.kappa) < self.mass_deadband:
+            return False
+        kq = round(est.kappa / self.mass_bin) * self.mass_bin
+        if abs(kq - self.hp.kappa) < 1e-9:
+            return False
+        self.hp.set_body_scale(kq)
+        self._trim_cache.clear()
+        self._ltv_cache = None
+        self._P_point = None
+        return True
+
+    def _edge_bounds(self, position, lam_raw, skip_x=None):
+        """
+        Wheel positions (odometry coordinates) between which the grounded
+        wheel stays on its tread and clear of risers, from the mapped edges
+        within reach of it.  Returns (s_min, s_max), None where free.
+
+        Without this the wheel that has just landed 3 cm past a stair nose
+        rolls back off it when a hard acceleration is commanded (the base
+        of a balancing robot first rolls backward to lean forward).
+
+        The bounds only forbid going further, they never ask the wheel to
+        move: the map position of the hub is a centimetre uncertain.  For
+        the same reason an edge counts as behind the wheel until the wheel
+        centre is half a wheel radius short of it (a wheel centre cannot
+        be nearer a riser it faces than its radius).  `skip_x`: map
+        position of an edge the caller bounds by other means.
+        """
+        cr, cw = self.hp.p.R, self.hp.p.r
+        wheel_x = self.x_map - cr * math.sin(lam_raw)
+        lo = hi = None
+        for e in self.tmap.landmarks():
+            if abs(e.step) < self.guard_min_step:
+                continue
+            if skip_x is not None and abs(e.x - skip_x) < 0.04:
+                continue
+            dx = wheel_x - e.x                  # > 0: the wheel is past the edge
+            if abs(dx) > self.guard_reach:
+                continue
+            if e.step > 0.0 and dx > -0.5 * cw:     # tread edge behind the wheel
+                b = position - max(0.0, dx - self.guard_margin)
+                lo = b if lo is None else max(lo, b)
+            elif e.step > 0.0:                      # riser ahead
+                b = position + max(0.0, -dx - cw - self.guard_clearance)
+                hi = b if hi is None else min(hi, b)
+            elif dx < 0.5 * cw:                     # drop ahead
+                b = position + max(0.0, -dx - self.guard_drop_margin)
+                hi = b if hi is None else min(hi, b)
+            else:                                   # riser behind (stepped down)
+                b = position - max(0.0, dx - cw - self.guard_clearance)
+                lo = b if lo is None else max(lo, b)
+        return lo, hi
 
     # ------------------------------------------------------------------
     # Main tick
@@ -631,6 +737,7 @@ class MPCBalanceController(BalanceControllerBase):
         af_R = a_R if a_R >= 0.0 else a_R + 2.0 * _PI_3
         lam_pivot = -(af_L + 0.5 * wrap120(af_R - af_L))
         lam_dot_raw = theta_dot - 0.5 * (self._phid_L + self._phid_R)
+        self._lam_raw = lam_raw
 
         # --- Terrain map: probe scans located on the terrain ---
         x_hub = self.hub_odom.update(position, -a_L, -a_R, self._slope)
@@ -651,7 +758,11 @@ class MPCBalanceController(BalanceControllerBase):
                 lam_raw, lam_dot_raw, self.x_map, self.tmap,
                 self.planner.mode == DriveMode.TWO_WD and steady, steady,
                 self._velocity_command)
-            self.planner.inhibit_flip = dv.inhibit_flip
+            # No emergency flip with the wheel within a few centimetres of a
+            # tread edge: rotating the cluster there throws it off the step.
+            near_edge = any(b is not None and abs(position - b) < 0.06
+                            for b in self._guard)
+            self.planner.inhibit_flip = dv.inhibit_flip or near_edge
             self.planner.hold_relatch = dv.active
             if dv.request_2wd:
                 self.planner.request_mode(DriveMode.TWO_WD, sim_time)
@@ -706,6 +817,17 @@ class MPCBalanceController(BalanceControllerBase):
         z0 = np.array([position, forward_velocity, theta, theta_dot, lam, lam_dot])
         self.z0 = z0
 
+        # --- Body mass scale: learn every tick, follow outside plan phases
+        #     (the executor asks for it between phases) ---
+        if self.mass_est is not None:
+            valid = not (out.transitioning or out.flipping or out.settling
+                         or manoeuvre or self.fallen)
+            self.mass_est.update(theta, theta_dot, forward_velocity, lam, lam_dot,
+                                 self.u[0], self.u[1],
+                                 0.5 * (self._phid_L + self._phid_R), valid)
+            if not plan_active:
+                self._apply_body_scale()
+
         # --- Position / velocity reference (controller owned) ---
         driving = abs(self._velocity_command) > 1e-4
         if out.reset_position:
@@ -737,6 +859,18 @@ class MPCBalanceController(BalanceControllerBase):
                 v_cmd = min(v_cmd, out.v_cap)
                 if dv is not None:
                     v_cmd = min(v_cmd, dv.v_cap)
+            if self.accel_limit > 0.0 and abs(v_cmd) > abs(self._v_slew) \
+                    and v_cmd * self._v_slew >= 0.0:
+                # Setting off, the base first rolls the other way, by a
+                # distance that grows with the acceleration: with a tread
+                # edge (or a riser) close on that side, start gently.
+                acc = self.accel_limit
+                bound = self._guard[0] if v_cmd > 0.0 else self._guard[1]
+                if bound is not None:
+                    acc *= min(1.0, max(0.15, abs(position - bound)
+                                        / self.guard_full_accel))
+                step = acc * T
+                v_cmd = self._v_slew + max(-step, min(step, v_cmd - self._v_slew))
             if driving:
                 self.target_position += v_cmd * T
                 self._was_driving = True
@@ -756,6 +890,7 @@ class MPCBalanceController(BalanceControllerBase):
             z0[0] = self.target_position
             z0[1] = float(np.clip(forward_velocity, -1.0, 1.0))
 
+        self._v_slew = v_cmd
         theta_ref = PITCH_SIGN * ref.pitch
         theta_rate_ref = PITCH_SIGN * ref.pitch_rate
         if out.theta_ref is not None:
@@ -782,10 +917,49 @@ class MPCBalanceController(BalanceControllerBase):
                 mode, z0, beta, dv if plan_active else None)
             self._Ad, self._Bd, self._cd = Ad[0], Bd[0], cd[0]
             self._mode = mode
+            self._guard = (None, None)
+            if (self.edge_guard and rows is not None and not plan_active
+                    and mode == ContactMode.SINGLE_CONTACT
+                    and not out.transitioning):
+                # The map position of the hub jitters by the 1 cm ray
+                # spacing; odometry is smooth.  The bounds are in odometry
+                # coordinates, so they are nearly constant and can be
+                # averaged (a jump is a slip correction: taken at once).
+                floor = dv.s_floor if dv is not None else None
+                raw = self._edge_bounds(
+                    position, lam_raw,
+                    dv.taken_x if floor is not None else None)
+                smooth = []
+                for b, prev in zip(raw, self._guard_prev):
+                    if b is not None and prev is not None and abs(b - prev) < 0.03:
+                        b = prev + (T / 0.25) * (b - prev)
+                    smooth.append(b)
+                self._guard_prev = tuple(smooth)
+                # The edge just stepped: from the executor (exact), not
+                # from the map.
+                if floor is not None:
+                    smooth[0] = floor if smooth[0] is None else max(smooth[0], floor)
+                self._guard = tuple(smooth)
+                G, H, g = rows
+                for bound, sign in ((self._guard[0], 1.0), (self._guard[1], -1.0)):
+                    if bound is None:
+                        continue
+                    k = self.guard_gain * sign
+                    Gs = np.zeros((self.N, 1, NX))
+                    Gs[:, 0, 0] = k
+                    G = np.concatenate([G, Gs], axis=1)
+                    H = np.concatenate([H, np.zeros((self.N, 1, NU))], axis=1)
+                    g = np.concatenate([g, np.full((self.N, 1), k * bound)],
+                                       axis=1)
+                rows = (G, H, g)
+            else:
+                self._guard_prev = (None, None)
         else:
             self._ltv_cache = None
             self._P_point = None
             self._lin_mode = None
+            self._guard = (None, None)
+            self._guard_prev = (None, None)
             clip = self.step_lin_clip if out.force_single_contact else None
             self._update_model(mode, lam, theta, clip=clip)
             Ad, Bd, cd = self._Ad, self._Bd, self._cd

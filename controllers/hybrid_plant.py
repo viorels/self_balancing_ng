@@ -127,7 +127,8 @@ def segments_from_profile(vertices):
 class Mode:
     """One contact mode: compiled dynamics, linearisation and forces."""
 
-    def __init__(self, kind, i, j, n_par, f, lin, forces, kin):
+    def __init__(self, plant, kind, i, j, n_par, f, lin, forces, kin):
+        self.plant = plant        # for the current body-mass scale
         self.kind = kind
         self.i = i
         self.j = j
@@ -135,18 +136,19 @@ class Mode:
         self.free = FREE[kind]
         self.force_names = FORCE_NAMES[kind]
         # CasADi functions (also used symbolically by the step planner)
-        self.F_f = f              # (z, u, p) -> z_dot
-        self.F_lin = lin          # (z, u, p) -> A, B, z_dot
-        self.F_forces = forces    # (z, u, p) -> contact forces
-        self.F_kin = kin          # (z, p)    -> q, v (floating base)
+        # The last argument, kappa, scales the body mass and inertia.
+        self.F_f = f              # (z, u, p, kappa) -> z_dot
+        self.F_lin = lin          # (z, u, p, kappa) -> A, B, z_dot
+        self.F_forces = forces    # (z, u, p, kappa) -> contact forces
+        self.F_kin = kin          # (z, p)           -> q, v (floating base)
         # One dense column [vec(A); vec(B); z_dot] per point, for fast
         # batched evaluation (N -> mapped function).
-        zs, us, ps = (ca.SX.sym('z', NX), ca.SX.sym('u', NU),
-                      ca.SX.sym('p', n_par))
-        A_, B_, f_ = lin(zs, us, ps)
-        F_ = forces(zs, us, ps)
+        zs, us, ps, ks = (ca.SX.sym('z', NX), ca.SX.sym('u', NU),
+                          ca.SX.sym('p', n_par), ca.SX.sym('kappa'))
+        A_, B_, f_ = lin(zs, us, ps, ks)
+        F_ = forces(zs, us, ps, ks)
         self.n_forces = int(F_.shape[0])
-        self._packed = ca.Function('packed', [zs, us, ps], [ca.densify(
+        self._packed = ca.Function('packed', [zs, us, ps, ks], [ca.densify(
             ca.vertcat(ca.vec(A_), ca.vec(B_), f_,
                        ca.vec(ca.jacobian(F_, zs)), ca.vec(ca.jacobian(F_, us)),
                        F_))])
@@ -157,10 +159,10 @@ class Mode:
         return tuple(k for k in range(3) if k not in self.free)
 
     def f(self, z, u, p):
-        return np.array(self.F_f(z, u, p)).ravel()
+        return np.array(self.F_f(z, u, p, self.plant.kappa)).ravel()
 
     def forces(self, z, u, p):
-        return np.array(self.F_forces(z, u, p)).ravel()
+        return np.array(self.F_forces(z, u, p, self.plant.kappa)).ravel()
 
     def kin(self, z, p):
         q, v = self.F_kin(z, p)
@@ -168,7 +170,7 @@ class Mode:
 
     def lin(self, z, u, p):
         """Exact linearisation z_dot ~= A z + B u + c about (z, u)."""
-        A, B, f0 = self.F_lin(z, u, p)
+        A, B, f0 = self.F_lin(z, u, p, self.plant.kappa)
         A, B = np.array(A), np.array(B)
         f0 = np.array(f0).ravel()
         c = f0 - A @ np.asarray(z, float) - B @ np.asarray(u, float)
@@ -198,7 +200,8 @@ class Mode:
             Pm = np.tile(Pm, (N, 1))
         if N not in self._mapped:
             self._mapped[N] = self._packed.map(N) if N > 1 else self._packed
-        out = self._mapped[N](Z.T, U.T, Pm.T).full()      # (84, N)
+        kap = np.full((1, N), self.plant.kappa)
+        out = self._mapped[N](Z.T, U.T, Pm.T, kap).full()      # (84, N)
         nA, nB = NX * NX, NX * NU
         A = out[:nA].T.reshape(N, NX, NX).transpose(0, 2, 1)   # vec() is column-major
         B = out[nA:nA + nB].T.reshape(N, NU, NX).transpose(0, 2, 1)
@@ -259,7 +262,7 @@ class Mode:
         acc_rows = [2 * k + 1 for k in self.free]
         lam_free = 2 in self.free and lam is None
         for _ in range(40):
-            A, B, f0 = self.F_lin(z, u, p)
+            A, B, f0 = self.F_lin(z, u, p, self.plant.kappa)
             A, B = np.array(A), np.array(B)
             f0 = np.array(f0).ravel()[acc_rows]
             if np.abs(f0).max() < 1e-10:
@@ -285,6 +288,11 @@ class HybridPlant:
 
     def __init__(self, params: PlantParams):
         self.p = params
+        # Scale on the body mass and inertia that every mode's functions
+        # are evaluated with (1 = as configured).  Set from an online
+        # estimate with set_body_scale(); results cached by callers must
+        # be dropped when it changes.
+        self.kappa = 1.0
         self._modes = {}
         self._build_floating_base()
 
@@ -296,13 +304,17 @@ class HybridPlant:
         a = q[2] + WHEEL_OFFSET[i]
         return ca.vertcat(q[0] + self.p.R * ca.sin(a), q[1] - self.p.R * ca.cos(a))
 
-    def _energies(self, q, v):
-        """Kinetic and potential energy for symbolic floating-base (q, v)."""
+    def set_body_scale(self, kappa: float):
+        self.kappa = float(kappa)
+
+    def _energies(self, q, v, kappa):
+        """Kinetic and potential energy for symbolic floating-base (q, v),
+        with the body mass and inertia scaled by kappa."""
         p = self.p
         hub = ca.vertcat(q[0], q[1])
         body = ca.vertcat(q[0] + p.l_cog * ca.sin(q[3]),
                           q[1] + p.l_cog * ca.cos(q[3]))
-        points = [(p.m_hub, hub), (p.m_body, body)]
+        points = [(p.m_hub, hub), (kappa * p.m_body, body)]
         points += [(2.0 * p.m_wheel, self._wheel_centre(q, i)) for i in range(3)]
         T = 0.0
         V = 0.0
@@ -311,7 +323,7 @@ class HybridPlant:
             T += 0.5 * m * ca.dot(vel, vel)
             V += m * p.g * pos[1]
         T += 0.5 * p.I_hub * v[2] ** 2
-        T += 0.5 * p.I_body * v[3] ** 2
+        T += 0.5 * kappa * p.I_body * v[3] ** 2
         T += 0.5 * p.n_wheels * p.I_wheel * v[4] ** 2
         return T, V
 
@@ -323,12 +335,13 @@ class HybridPlant:
     def _build_floating_base(self):
         q = ca.SX.sym('q', 5)
         v = ca.SX.sym('v', 5)
-        T, V = self._energies(q, v)
+        kap = ca.SX.sym('kappa')
+        T, V = self._energies(q, v, kap)
         mom = ca.gradient(T, v)
         M = ca.jacobian(mom, v)
         bias = ca.jtimes(mom, q, v) - ca.gradient(T, q) + ca.gradient(V, q)
-        self._fb = ca.Function('fb', [q, v], [M, bias])
-        self._TV = ca.Function('TV', [q, v], [T, V])
+        self._fb = ca.Function('fb', [q, v, kap], [M, bias])
+        self._TV = ca.Function('TV', [q, v, kap], [T, V])
         self._jc = [ca.Function(f'jc{i}', [q],
                                 [ca.jacobian(self._wheel_centre(q, i), q)])
                     for i in range(3)]
@@ -340,7 +353,7 @@ class HybridPlant:
         return np.array(self._wc(q))
 
     def mass_matrix(self, q):
-        M, _ = self._fb(q, np.zeros(5))
+        M, _ = self._fb(q, np.zeros(5), self.kappa)
         return np.array(M)
 
     # ------------------------------------------------------------------
@@ -365,6 +378,7 @@ class HybridPlant:
         rolling = kind in ('S', 'D')
         n_par = (3 if rolling else 2) + (3 if j is not None else 0)
         par = ca.SX.sym('p', n_par)
+        kap = ca.SX.sym('kappa')
 
         s, th, lam = z[0], z[2], z[4]
         coords = [z[0], z[2], z[4]]
@@ -392,7 +406,7 @@ class HybridPlant:
         v = G @ yd
 
         # --- Minimal-coordinate Lagrangian dynamics ---
-        T, V = self._TV(q, v)
+        T, V = self._TV(q, v, kap)
         mom = ca.gradient(T, yd)
         My = ca.jacobian(mom, yd)
         bias = ca.jtimes(mom, y, yd) - ca.gradient(T, y) + ca.gradient(V, y)
@@ -407,7 +421,7 @@ class HybridPlant:
 
         # --- Contact forces from the floating-base residual ---
         qdd = ca.jtimes(v, y, yd) + G @ ydd
-        Mq, hq = self._fb(q, v)
+        Mq, hq = self._fb(q, v, kap)
         res = Mq @ qdd + hq - Qq
         Jc_i = self._jc[i](q)
         e_w = ca.DM([[0, 0, 0, 0, 1]])
@@ -432,11 +446,11 @@ class HybridPlant:
 
         name = f"{kind}{i}{'' if j is None else j}"
         return Mode(
-            kind, i, j, n_par,
-            ca.Function(f'f_{name}', [z, u, par], [zdot]),
-            ca.Function(f'lin_{name}', [z, u, par],
+            self, kind, i, j, n_par,
+            ca.Function(f'f_{name}', [z, u, par, kap], [zdot]),
+            ca.Function(f'lin_{name}', [z, u, par, kap],
                         [ca.densify(A), ca.densify(B), zdot]),
-            ca.Function(f'forces_{name}', [z, u, par], [forces]),
+            ca.Function(f'forces_{name}', [z, u, par, kap], [forces]),
             ca.Function(f'kin_{name}', [z, par], [q, v]),
         )
 

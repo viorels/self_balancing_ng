@@ -180,7 +180,14 @@ Both mechanisms reduce to the same abstraction: **any actuator motion that displ
 |------|-------------|
 | `flat` | Uniform plane, friction 1.0 |
 | `heightfield` | Procedural, flat spawn zone, ascending stairs (+X) and descending (−X), 15 mm steps |
-| `box_stairs` | Sharp box primitives, 100–150 mm steps, 200 mm tread depth |
+| `box_stairs` | Sharp box primitives, 100 mm steps (configurable), 200 mm tread depth |
+| `ramp` | Inclined plane up to a plateau, and down again |
+| `ramp_stairs` | Ramp up to a plateau, then box stairs |
+| `course` | Ramp, curb with a drop behind it, stairs up and down, in one line |
+
+`tribot_sim.py --terrain NAME` selects a demo terrain from the command line
+(see `docs/DEPLOYMENT.md`); steps of 30 to 100 mm are climbed and descended
+(see `docs/MPC_CONTROLLER.md`).
 
 Stair negotiation changes the flip dynamics: shorter rotation needed (wheel lands on the step edge sooner) and shorter effective pendulum length.
 

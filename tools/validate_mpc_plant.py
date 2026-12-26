@@ -263,7 +263,8 @@ HP_R = 0.0   # wheel radius, set in validate_hybrid
 ACC_FLOOR = 5.0
 
 
-def run_case(cfg, hp, mode, par, seg, seg_j, z0, u, preload=0.03, window=0.03):
+def run_case(cfg, hp, mode, par, seg, seg_j, z0, u, preload=0.03, window=0.03,
+             mass_scale=1.0):
     """
     Place the robot in a contact mode, apply constant torques, settle the
     contacts under that load, run freely for `preload` seconds, then
@@ -276,8 +277,15 @@ def run_case(cfg, hp, mode, par, seg, seg_j, z0, u, preload=0.03, window=0.03):
     has built up, and that transient is not part of the rigid model.
     Returns (acc_sim, acc_model, f_sim, f_model, slip) with slip the wheel's
     rim speed relative to the ground at the end (m/s).
+
+    `mass_scale` scales the SIMULATED body mass and inertia only; the model
+    follows through hp.kappa (set by the caller).
     """
     model, data, robot = load(cfg)
+    if mass_scale != 1.0:
+        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'c_body')
+        model.body_mass[bid] *= mass_scale
+        model.body_inertia[bid] *= mass_scale
     q0, _ = mode.kin(z0, par)
     place(model, data, robot, q0)
     apply(robot, u[0], u[1])
@@ -444,6 +452,38 @@ def validate_hybrid(cfg, plant, verbose=False):
                       f"model {np.round(a_m, 2)}")
                 print(f"      forces {mode.force_names}  sim {np.round(f_s, 2)}  "
                       f"model {np.round(f_m, 2)}")
+
+    print("\n=== 7. Body mass scale: simulated body x k, model with kappa = k ===")
+    print("  (and, for contrast, the error of the model left at kappa = 1)")
+    by_label = {c[0]: c for c in cases}
+    for label, u in (("2WD on the flat", (0.0, 0.3)),
+                     ("oblique stance, floor + 10 cm tread", (0.5, 0.3))):
+        (_, terrain, slope, riser, mode, par, seg, seg_j, z0, _,
+         tol) = by_label[label]
+        cfg.terrain.terrain_type = terrain
+        cfg.terrain.ramp_angle_deg = float(slope)
+        cfg.terrain.stair_step_height = [riser, riser]
+        cfg.terrain.stair_num_steps = 1
+        cfg.terrain.stair_top_length = 1.0
+        print(f"  {label}  (mode {mode.kind}, tolerance {tol * 100:.0f}%)")
+        for k in (0.9, 1.1):
+            errs = []
+            for kappa in (k, 1.0):
+                hp.set_body_scale(kappa)
+                a_s, a_m, f_s, f_m, _ = run_case(cfg, hp, mode, par, seg, seg_j,
+                                                 z0, np.array(u), mass_scale=k)
+                scale = np.array([weight * r if nm.startswith('tau') else weight
+                                  for nm in mode.force_names])
+                errs.append((np.abs(a_s - a_m).max()
+                             / max(ACC_FLOOR, np.abs(a_s).max()),
+                             (np.abs(f_s - f_m) / scale).max()))
+            hp.set_body_scale(1.0)
+            good = errs[0][0] <= tol and errs[0][1] <= tol
+            ok_all &= good
+            print(f"    body x {k:.1f}: accel error {errs[0][0] * 100:5.1f}%  "
+                  f"force error {errs[0][1] * 100:5.1f}%  "
+                  f"{'ok' if good else 'OUT OF TOLERANCE'}   "
+                  f"(kappa = 1: {errs[1][0] * 100:.1f}% / {errs[1][1] * 100:.1f}%)")
     return ok_all
 
 

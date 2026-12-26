@@ -6,12 +6,25 @@ Wires together: config, robot, input, controller, physics, telemetry.
 No control logic, no sensor code, no motor physics lives here.
 
 USAGE:
-    python3 tribot_sim.py [--drive V] [--drive-at T] [--drive-for S] [--seed N]
+    python3 tribot_sim.py [--terrain NAME] [--height M] [--slope DEG]
+                          [--mode 4wd|2wd] [--drive V] [--drive-at T]
+                          [--drive-for S] [--seed N] [--no-follow]
 
+    --terrain     flat, stairs, stairs_updown, stairs_down, curb, ramp,
+                  rampstairs or course (ramp, curb and stairs in one line);
+                  default: the terrain configured in config.py
+    --height M    riser height of every step (m)
+    --slope DEG   ramp angle (deg)
+    --mode        start in 4WD (default) or balancing in 2WD
     --drive V     scripted forward velocity command (m/s), applied after
                   --drive-at seconds (default 1.0) for --drive-for seconds
                   (default: until the end); overrides the gamepad while active
     --seed N      seed the sensor-noise RNG (reproduces a headless run)
+    --no-follow   keep the camera where it is put (default: it follows the
+                  robot; orbit and zoom with the mouse as usual)
+
+Example: the whole course at 0.4 m/s
+    python3 tribot_sim.py --terrain course --drive 0.4
 """
 
 import argparse
@@ -30,7 +43,8 @@ from robot_state import DriveMode
 from input.gamepad import Gamepad
 from input.input_manager import InputManager
 from plotjuggler_udp import PlotJugglerStreamer
-from terrain import get_terrain_xml, post_load_terrain
+from terrain import (PRESETS, apply_preset, get_terrain_xml,
+                     post_load_terrain, profile_height, terrain_profile)
 from mcp.sim_bridge import SimBridge
 
 
@@ -178,7 +192,32 @@ def _parse_args():
                     help='duration (s) of the scripted drive (default: unlimited)')
     ap.add_argument('--seed', type=int, default=None,
                     help='seed the sensor-noise RNG')
+    ap.add_argument('--terrain', choices=PRESETS, default=None,
+                    help='demo terrain (default: as configured in config.py)')
+    ap.add_argument('--height', type=float, default=None,
+                    help='riser height of every step (m)')
+    ap.add_argument('--slope', type=float, default=None,
+                    help='ramp angle (deg)')
+    ap.add_argument('--mode', choices=('4wd', '2wd'), default=None,
+                    help='start mode (default: as configured, 4WD)')
+    ap.add_argument('--no-follow', action='store_true',
+                    help='do not move the camera with the robot')
     return ap.parse_args()
+
+
+_EXEC_PHASE_NAMES = {1: 'APPROACH', 2: 'SWEEP', 3: 'TRANSFER', 4: 'RISE',
+                     5: 'HOLD (cannot be stepped)'}
+
+
+def _set_start_mode(robot, two_wd):
+    """Software state of a robot spawned balancing in 2WD (the pose itself
+    comes from config.sim.initial_triplet_angle)."""
+    if not two_wd:
+        return
+    robot.drive_mode = DriveMode.TWO_WD
+    robot.triplet_base_angle = CONFIG.sim.initial_triplet_angle
+    robot.triplet_ctrl_L.drive_mode = robot.drive_mode
+    robot.triplet_ctrl_R.drive_mode = robot.drive_mode
 
 
 def run_simulation(args=None):
@@ -193,6 +232,20 @@ def run_simulation(args=None):
     print("Tribot Self-Balancing Robot — MuJoCo Simulation")
     print("=" * 70)
 
+    # --- Terrain and start pose from the command line ---
+    spawn_d = 0.0
+    if args.terrain is not None:
+        spawn_d = apply_preset(CONFIG, args.terrain, args.height, args.slope)
+    elif args.height is not None or args.slope is not None:
+        if args.height is not None:
+            CONFIG.terrain.stair_step_height = [args.height, args.height]
+        if args.slope is not None:
+            CONFIG.terrain.ramp_angle_deg = args.slope
+    two_wd = args.mode == '2wd'
+    if two_wd:
+        CONFIG.sim.initial_triplet_angle = math.pi / 3
+        CONFIG.sim.initial_height = 0.178
+
     # --- Build scene XML (MJCF + terrain) ---
     script_dir = os.path.dirname(os.path.abspath(__file__))
     mjcf_path = os.path.join(script_dir, CONFIG.sim.mjcf_path)
@@ -205,6 +258,11 @@ def run_simulation(args=None):
     # Apply initial pitch via quaternion
     quat = _euler_to_mj_quat(0, CONFIG.sim.initial_pitch, 0)
     data.qpos[3:7] = quat
+    if args.terrain is not None or two_wd:
+        # Spawn on the ground of the chosen terrain (forward is world -X).
+        spawn_z = profile_height(terrain_profile(CONFIG), spawn_d)
+        data.qpos[0] = -spawn_d
+        data.qpos[2] = CONFIG.sim.initial_height + spawn_z
 
     # Forward kinematics before robot init
     mujoco.mj_forward(model, data)
@@ -215,6 +273,7 @@ def run_simulation(args=None):
     # --- Robot ---
     print("\nLoading tribot MJCF...")
     robot = TribotBalanceBot(model, data, CONFIG)
+    _set_start_mode(robot, two_wd)
 
     _print_config_summary(model, robot, CONFIG)
 
@@ -225,6 +284,10 @@ def run_simulation(args=None):
     viewer.cam.azimuth = 120
     viewer.cam.elevation = -20
     viewer.cam.lookat[:] = [0, 0, 0.15]
+    follow = not args.no_follow
+    if follow:
+        viewer.cam.lookat[:] = data.xpos[robot.body_id]
+    last_exec = (0, 0.0)
     viewer.opt.geomgroup[3] = 1   # terrain geoms live in group 3 (ray probes)
 
     # --- Input ---
@@ -278,6 +341,7 @@ def run_simulation(args=None):
                 robot.set_drive_mode(target)
             elif ctype == "reset":
                 robot.reset()
+                _set_start_mode(robot, two_wd)
                 _bridge_vel_cmd = _bridge_yaw = _bridge_lean = None
                 _bridge_ticks_left = 0
                 sim_time = 0.0
@@ -289,6 +353,7 @@ def run_simulation(args=None):
             _reset_requested = False
             print("[key] R pressed — resetting robot")
             robot.reset()
+            _set_start_mode(robot, two_wd)
             _bridge_vel_cmd = _bridge_yaw = _bridge_lean = None
             _bridge_ticks_left = 0
             sim_time = 0.0
@@ -338,7 +403,9 @@ def run_simulation(args=None):
         mujoco.mj_step(model, data)
         sim_time += CONFIG.sim.timestep
 
-        # --- Sync viewer ---
+        # --- Sync viewer (the camera target follows the robot body) ---
+        if follow:
+            viewer.cam.lookat[:] = data.xpos[robot.body_id]
         viewer.sync()
 
         # --- Telemetry: pull from robot + controller, merge, stream ---
@@ -351,6 +418,15 @@ def run_simulation(args=None):
         }
         pj.send(telem)
         bridge.push_state(telem)
+
+        # --- Announce planned-step phases ---
+        ex = (int(ctrl_telem.get('exec_phase', 0)),
+              float(ctrl_telem.get('exec_height', 0.0)))
+        if ex[0] != last_exec[0] and ex[0] in _EXEC_PHASE_NAMES:
+            what = 'riser' if ex[1] > 0 else 'drop'
+            print(f"[{sim_time:6.2f}s] step: {_EXEC_PHASE_NAMES[ex[0]]:9s} "
+                  f"{what} {abs(ex[1]) * 100:.0f} cm")
+        last_exec = ex
 
         # --- Periodic console log ---
         if sim_time - last_log_time >= log_interval:

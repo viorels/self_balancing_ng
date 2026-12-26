@@ -9,6 +9,12 @@ Supported values:
     'box_stairs'  — sharp-edged stairs built from box primitives
     'ramp'        — inclined plane up to a plateau (and optionally down again)
     'ramp_stairs' — ramp up to a plateau, then box stairs up from it
+    'course'      — ramp up and down, a curb with a drop behind it, then
+                    stairs up and down, in one line
+
+`apply_preset(config, name)` configures one of the named demo terrains
+(PRESETS); the viewer (`tribot_sim.py --terrain`) and the headless runner
+share it.
 
 The robot's forward direction at spawn is world -X, so the "forward"
 terrain is built toward -X.  `terrain_profile(config)` returns the same
@@ -63,11 +69,12 @@ def get_terrain_xml(config):
         return _flat_xml(config)
     elif kind == 'heightfield':
         return _heightfield_xml(config)
-    elif kind in ('box_stairs', 'ramp', 'ramp_stairs'):
+    elif kind in ('box_stairs', 'ramp', 'ramp_stairs', 'course'):
         return _profile_xml(config)
     else:
         raise ValueError(f"Unknown terrain type: '{kind}'. Choose from: "
-                         "flat, heightfield, box_stairs, ramp, ramp_stairs")
+                         "flat, heightfield, box_stairs, ramp, ramp_stairs, "
+                         "course")
 
 
 def terrain_profile(config, forward=True):
@@ -83,6 +90,74 @@ def terrain_profile(config, forward=True):
         return [(-10.0, 0.0), (10.0, 0.0)]
     b = _build_profile(config, forward)
     return b.vertices()
+
+
+PRESETS = ('flat', 'stairs', 'stairs_updown', 'stairs_down', 'curb',
+           'ramp', 'rampstairs', 'course')
+
+
+def apply_preset(config, name, height=None, slope=None):
+    """Configure `config.terrain` for a named demo terrain.
+
+    height   riser height (m) of every step, default: as configured
+    slope    ramp angle (deg), default: as configured
+
+    Returns the forward distance from the world origin at which the robot
+    should be spawned (non-zero only where it starts on top of something).
+    """
+    t = config.terrain
+    if height is not None:
+        t.stair_step_height = [height, height]
+    if slope is not None:
+        t.ramp_angle_deg = slope
+    spawn_d = 0.0
+    if name == 'flat':
+        t.terrain_type = 'flat'
+    elif name == 'stairs':
+        t.terrain_type = 'box_stairs'
+    elif name == 'curb':
+        t.terrain_type = 'box_stairs'
+        t.stair_num_steps = 1
+        t.stair_top_length = 2.0
+        t.stair_descend = False
+    elif name == 'stairs_updown':
+        t.terrain_type = 'box_stairs'
+        t.stair_top_length = 0.6
+        t.stair_descend = True
+    elif name == 'stairs_down':
+        t.terrain_type = 'box_stairs'
+        t.stair_top_length = 1.0
+        t.stair_descend = True
+        top_end = (t.stair_start_x + t.stair_num_steps * t.stair_step_depth
+                   + t.stair_top_length)
+        spawn_d = top_end - 0.6
+    elif name == 'ramp':
+        t.terrain_type = 'ramp'
+        t.ramp_descend = True
+    elif name == 'rampstairs':
+        t.terrain_type = 'ramp_stairs'
+        t.stair_top_length = 0.6
+        t.stair_descend = False
+    elif name == 'course':
+        t.terrain_type = 'course'
+        t.stair_top_length = max(t.stair_top_length, 0.6)
+    else:
+        raise ValueError(f"Unknown terrain preset: '{name}'. Choose from: "
+                         + ", ".join(PRESETS))
+    return spawn_d
+
+
+def profile_height(profile, d):
+    """Ground height of a terrain profile (see terrain_profile) at d."""
+    z = profile[0][1]
+    for (d0, z0), (d1, z1) in zip(profile[:-1], profile[1:]):
+        if d1 - d0 < 1e-9:
+            if d >= d0:
+                z = z1
+            continue
+        if d0 <= d <= d1:
+            return z0 + (z1 - z0) * (d - d0) / (d1 - d0)
+    return z if d >= profile[-1][0] else profile[0][1]
 
 
 def post_load_terrain(model, config):
@@ -249,7 +324,9 @@ class _Profile:
         self._geom('ramp', (length / 2.0, self.half_y, t / 2.0),
                    (self.x_sign * cd, 0.0, cz), quat=quat, shade=self._n)
         self.d += length * ca
-        self.z = max(0.0, self.z + length * sa)
+        self.z = self.z + length * sa
+        if self.z < 1e-9:
+            self.z = 0.0
         self._verts.append((self.d, self.z))
 
     def vertices(self):
@@ -298,6 +375,29 @@ def _build_profile(config, forward=True):
         b.ramp(a, t.ramp_length)
         b.flat(t.ramp_plateau_length)
         _add_stairs(b, config, height)
+    elif kind == 'course':
+        # Ramp up and down, a curb with a drop behind it, stairs up and
+        # down.  Level ground of `course_gap` separates the features (the
+        # 4WD to 2WD shift before a step needs it).
+        a = math.radians(t.ramp_angle_deg)
+        n = t.stair_num_steps
+        b.flat(t.ramp_start_x)
+        b.ramp(a, t.ramp_length)
+        b.flat(t.ramp_plateau_length)
+        b.ramp(-a, t.ramp_length)
+        b.flat(t.course_gap)
+        b.step(height)
+        b.flat(t.course_curb_length)
+        b.step(-height)
+        b.flat(t.course_gap)
+        for i in range(n):
+            b.step(height)
+            b.flat(t.stair_step_depth
+                   + (max(t.stair_top_length, 0.6) if i == n - 1 else 0.0))
+        for i in range(n):
+            b.step(-height)
+            if i < n - 1:
+                b.flat(t.stair_step_depth)
     else:
         raise ValueError(kind)
     return b
