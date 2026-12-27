@@ -6,13 +6,11 @@ loop can treat them uniformly — no hasattr() branching.
 """
 
 from controllers.base import BalanceControllerBase
-from controllers.control_pid import BalanceController
 from controllers.control_lqr import LQRBalanceController
 from controllers.control_mpc import MPCBalanceController
 
 __all__ = [
     'BalanceControllerBase',
-    'BalanceController',
     'LQRBalanceController',
     'MPCBalanceController',
 ]

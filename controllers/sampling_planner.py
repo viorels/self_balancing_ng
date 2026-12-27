@@ -15,12 +15,12 @@ prediction.  The planner is MuJoCo MPC's default one, predictive sampling:
 
 Nothing inside a rollout is closed-loop; feedback comes from replanning.
 
-Two kinds of cost are here.  ReachCost is written the way MuJoCo MPC
-writes its tasks: a goal beyond the edge and a balance term (the capture
-point over the support), no path; it is run with a short horizon (0.3 s,
-about two fall times of the body).  StepCost and TrackCost are the earlier
-attempts, built on the key poses or the path of StepPlanner's static plan
-with a 0.8 s horizon; they did not complete a step.
+The cost, ReachCost, is written the way MuJoCo MPC writes its tasks: a
+goal beyond the edge and a balance term (the capture point over the
+support), no path.  The horizon is short, 0.5 s, about three fall times of
+the body.  (Costs built on the key poses or the path of StepPlanner's
+static plan, with a 0.8 s horizon, were tried first and did not complete a
+step.)
 
 The planner commands both sides equally; SideSync adds the controller's
 yaw and left/right hub corrections on top, without which the two clusters
@@ -43,7 +43,6 @@ from __future__ import annotations
 import math
 import os
 import time
-from dataclasses import dataclass
 
 import mujoco
 import numpy as np
@@ -51,7 +50,7 @@ from mujoco import rollout
 
 from terrain import build_scene_xml, terrain_profile
 
-from .mpc_plant import PITCH_SIGN, _2PI_3, _PI_3
+from .mpc_plant import PITCH_SIGN
 
 NU = 2
 
@@ -260,258 +259,14 @@ class SideSync:
 
 
 # ============================================================================
-# Cost: the key poses of a step, reached in order
+# Cost: a goal and a balance term
 # ============================================================================
-
-@dataclass
-class Waypoint:
-    name: str
-    theta: float           # body pitch
-    c: float               # cluster rotation
-    d: float               # hub forward position
-    z: float               # hub height
-
-
-class StepCost:
-    """
-    Cost of a step up a riser (h > 0) or down a drop (h < 0).
-
-    'waypoint': the key poses of the statically balanced plan, in order,
-    with no timetable: TOUCH (the new wheel B resting on the far level),
-    LOADED (the body leaned until the weight is on B), DONE (upright over
-    B).  'touch': TOUCH then DONE.  'goal': DONE only, the planner finds
-    its own way there.
-    """
-
-    def __init__(self, pm: PlannerModel, config, h: float, theta_touch: float,
-                 theta_loaded: float, lam_touch: float, wheel_dx: float,
-                 state0, kind: str = 'waypoint'):
-        m = config.mpc
-        self.pm = pm
-        self.kind = kind
-        R = config.robot.triplet_radius
-        f0 = pm.features(state0)
-        lam0 = -((f0['c'] + _PI_3 + _PI_3) % _2PI_3 - _PI_3)   # stance leg angle
-        d_a = float(f0['d']) - R * math.sin(lam0)               # stance wheel A
-        z_a = float(f0['z']) - R * math.cos(lam0)
-        c0 = float(f0['c']) + lam0                              # c with A under the hub
-        touch = Waypoint('TOUCH', theta_touch, c0 - lam_touch,
-                         d_a + R * math.sin(lam_touch),
-                         z_a + R * math.cos(lam_touch))
-        loaded = Waypoint('LOADED', theta_loaded, touch.c, touch.d, touch.z)
-        done = Waypoint('DONE', 0.0, c0 - _2PI_3, d_a + wheel_dx, z_a + h + R)
-        self.waypoints = {'waypoint': [touch, loaded, done],
-                          'touch': [touch, done], 'goal': [done]}[kind]
-        self.index = 0
-        self.w_theta = m.sample_w_theta
-        self.w_c = m.sample_w_c
-        self.w_pos = m.sample_w_pos
-        self.w_rate = m.sample_w_rate
-        self.w_u = np.array(m.sample_w_u)
-        self.w_du = m.sample_w_du
-        self.tilt_limit = m.sample_tilt_limit
-        self._rest = 0.0
-
-    @property
-    def target(self) -> Waypoint:
-        return self.waypoints[self.index]
-
-    @property
-    def name(self) -> str:
-        return self.target.name
-
-    @property
-    def done(self) -> bool:
-        return self._rest >= 0.2
-
-    def advance(self, state, T: float):
-        """Move to the next key pose once the robot is at the current one."""
-        f = self.pm.features(state)
-        w = self.target
-        here = abs(f['d'] - w.d) < 0.02 and abs(f['z'] - w.z) < 0.012
-        if w.name == 'TOUCH':
-            # B resting on the far level: the cluster at the touch angle
-            # with the hub where that puts it, and no longer turning.
-            if here and abs(f['c'] - w.c) < 0.06 and abs(f['c_dot']) < 0.5:
-                self.index += 1
-        elif w.name == 'LOADED':
-            # Leaned far enough that B carries the weight, B still down.
-            # The pose itself is on the edge of the rear wheel lifting, so
-            # it is not waited for exactly.
-            if abs(f['z'] - w.z) < 0.015 and abs(f['c'] - w.c) < 0.08 \
-                    and f['theta'] > w.theta - 0.12:
-                self.index += 1
-        else:
-            at_rest = (abs(f['c'] - w.c) < 0.12 and abs(f['theta']) < 0.12
-                       and abs(f['z'] - w.z) < 0.015
-                       and abs(f['d_dot']) < 0.08 and abs(f['theta_dot']) < 0.4)
-            self._rest = self._rest + T if at_rest else 0.0
-
-    def __call__(self, states, u):
-        """Cost of each rollout: states (N, n, nstate), inputs (N, n, 2)."""
-        f = self.pm.features(states)
-        w = self.target
-        run = (self.w_theta * (f['theta'] - w.theta) ** 2
-               + self.w_c * (f['c'] - w.c) ** 2
-               + self.w_pos * ((f['d'] - w.d) ** 2 + (f['z'] - w.z) ** 2)
-               + (u ** 2) @ self.w_u)
-        # Smooth inputs: what the noise adds from one step to the next.
-        du = np.diff(u, axis=1)
-        smooth = self.w_du * ((du ** 2) @ self.w_u).mean(axis=1) / self.pm.dt
-        # Leaving the horizon in motion is paid for at its end.
-        end = self.w_rate * (f['d_dot'][:, -1] ** 2
-                             + 0.05 * f['theta_dot'][:, -1] ** 2
-                             + 0.05 * f['c_dot'][:, -1] ** 2)
-        fallen = (np.abs(f['theta']) > self.tilt_limit).any(axis=1)
-        return run.mean(axis=1) + smooth + end + 1e3 * fallen
-
-
-class TrackCost:
-    """
-    Cost of following the statically balanced step plan (StepPlanner) on
-    the full scene: the plan's path in body pitch, cluster rotation and hub
-    position, with the plan's own torques as the inputs to stay near.  The
-    sampler is then a tracking controller whose prediction has the real
-    contacts in it.
-
-    The path is indexed by a clock that stops at the end of each phase
-    until the robot is there (wheel landed; weight on it), and a rollout
-    never looks past the end of the phase it starts in.
-    """
-
-    NAMES = ('SWEEP', 'TRANSFER', 'RISE')
-
-    def __init__(self, pm: PlannerModel, config, plan, state0):
-        m = config.mpc
-        self.pm = pm
-        R = config.robot.triplet_radius
-        geo = plan.geometry
-        f0 = pm.features(state0)
-        lam0 = -((f0['c'] + _PI_3 + _PI_3) % _2PI_3 - _PI_3)
-        d_a = float(f0['d']) - R * math.sin(lam0)       # stance wheel A
-        z_a = float(f0['z']) - R * math.cos(lam0)
-        c0 = float(f0['c']) + lam0
-        d_b, z_b = d_a + geo.wheel_dx, z_a + geo.h      # landed wheel B
-        t, th, c, d, z, u = [], [], [], [], [], []
-        self.t_end = []
-        t_base = 0.0
-        for k, ph in enumerate(plan.phases):
-            lam = ph.z[:, 4]
-            if k == 0:                                  # on A
-                ck, dk, zk = (c0 - lam, d_a + R * np.sin(lam),
-                              z_a + R * np.cos(lam))
-            elif k == 1:                                # A and B, locked
-                lam_a = lam[0] + _2PI_3
-                ck = np.full_like(lam, c0 - lam_a)
-                dk = np.full_like(lam, d_a + R * math.sin(lam_a))
-                zk = np.full_like(lam, z_a + R * math.cos(lam_a))
-            else:                                       # on B
-                ck, dk, zk = (c0 - _2PI_3 - lam, d_b + R * np.sin(lam),
-                              z_b + R * np.cos(lam))
-            t.append(t_base + ph.t)
-            th.append(ph.z[:, 2]); c.append(ck); d.append(dk); z.append(zk)
-            u.append(ph.u)
-            t_base += ph.duration
-            self.t_end.append(t_base)
-        self.t = np.concatenate(t)
-        self.ref = np.column_stack([np.concatenate(th), np.concatenate(c),
-                                    np.concatenate(d), np.concatenate(z)])
-        self.u_ff = np.vstack(u)
-        self.theta_loaded = float(plan.phases[1].theta_end)
-        self.index = 0                 # phase
-        self.clock = 0.0
-        self.w = np.array([m.sample_w_theta, m.sample_w_c,
-                           m.sample_w_pos, m.sample_w_pos])
-        self.w_rate = m.sample_w_rate
-        self.w_u = np.array(m.sample_w_u)
-        self.w_du = m.sample_w_du
-        self.tilt_limit = m.sample_tilt_limit
-        self.lag_tol = m.sample_lag_tolerance
-        self._rest = 0.0
-
-    @property
-    def name(self) -> str:
-        return self.NAMES[self.index]
-
-    @property
-    def done(self) -> bool:
-        return self._rest >= 0.2
-
-    def _at(self, tau):
-        """Reference [theta, c, d, z] and inputs at plan times tau."""
-        tau = np.minimum(tau, self.t_end[self.index])
-        ref = np.stack([np.interp(tau, self.t, self.ref[:, k])
-                        for k in range(4)], axis=-1)
-        uff = np.stack([np.interp(tau, self.t, self.u_ff[:, k])
-                        for k in range(NU)], axis=-1)
-        return ref, uff
-
-    def feedforward(self, times):
-        """The plan's inputs at `times` ahead of now (for the first guess)."""
-        return self._at(self.clock + np.asarray(times))[1]
-
-    def advance(self, state, T: float):
-        f = self.pm.features(state)
-        end = self.t_end[self.index]
-        # The clock waits while the robot lags the path by more than the
-        # tolerance (in the coordinate that leads the phase: the cluster
-        # rotation, or the body pitch during the transfer).
-        k = 0 if self.index == 1 else 1
-        meas = f['theta'] if k == 0 else f['c']
-        now = self._at(np.array(self.clock))[0][k]
-        goal = self._at(np.array(end))[0][k]
-        direction = 1.0 if goal >= now else -1.0
-        if direction * (meas - now) >= -self.lag_tol:
-            self.clock = min(self.clock + T, end)
-        if self.clock < end:
-            return
-        ref = self._at(np.array(end))[0]
-        on_path = abs(f['c'] - ref[1]) < 0.08 and abs(f['z'] - ref[3]) < 0.015
-        if self.index == 0:
-            if on_path and abs(f['c_dot']) < 0.5:
-                self.index = 1
-        elif self.index == 1:
-            if on_path and f['theta'] > self.theta_loaded - 0.06 \
-                    and abs(f['theta_dot']) < 0.5:
-                self.index = 2
-        else:
-            at_rest = (on_path and abs(f['theta']) < 0.12
-                       and abs(f['d_dot']) < 0.08 and abs(f['theta_dot']) < 0.4)
-            self._rest = self._rest + T if at_rest else 0.0
-
-    def __call__(self, states, u):
-        f = self.pm.features(states)
-        n = states.shape[1]
-        ref, uff = self._at(self.clock + (np.arange(n) + 1) * self.pm.dt)
-        err = np.stack([f['theta'], f['c'], f['d'], f['z']], axis=-1) - ref
-        run = (err ** 2) @ self.w + ((u - uff) ** 2) @ self.w_u
-        du = np.diff(u - uff, axis=1)
-        smooth = self.w_du * ((du ** 2) @ self.w_u).mean(axis=1) / self.pm.dt
-        end = self.w_rate * (f['d_dot'][:, -1] ** 2
-                             + 0.05 * f['theta_dot'][:, -1] ** 2
-                             + 0.05 * f['c_dot'][:, -1] ** 2)
-        fallen = (np.abs(f['theta']) > self.tilt_limit).any(axis=1)
-        return run.mean(axis=1) + smooth + end + 1e3 * fallen
-
-
-@dataclass
-class Goal:
-    """One place for the hub to get to (ReachCost)."""
-    name: str
-    edge: float            # the riser or drop it lies beyond
-    level: float           # ground height there
-    d: float               # hub forward position
-    z: float               # hub height
-    z_2wd: float           # hub height standing there on one wheel pair
-    tol: float             # how near d counts as there
-    final: bool            # the last one: the robot is to come to rest
-    steps: int = 1         # edges to cross on the way to it
-
 
 class ReachCost:
     """
-    Cost of a step with no path in it (as MuJoCo MPC writes its tasks): a
-    goal and a balance term, and the sampler finds the motion.
+    Cost of a step, or of a staircase, with no path in it (as MuJoCo MPC
+    writes its tasks): a goal and a balance term, and the sampler finds the
+    motion.
 
       goal      the centre of mass over a point beyond the edge, the hub at
                 a standing height above that level;
@@ -522,20 +277,19 @@ class ReachCost:
     Distances are costed with a smooth absolute value, sqrt(x^2 + p^2) - p:
     far from the goal the pull stays the same instead of growing.
 
-    Every edge ahead of the robot gets a goal, and the goal moves on when
-    the robot is at it.  On a level long enough to rest on two wheel pairs
-    the goal is `sample_goal_past` beyond the edge and is the last one.  On
-    a shorter tread it is the middle of the tread on ONE wheel pair (2WD;
-    two do not fit), held for `sample_tread_pause` seconds before the next;
-    with `sample_tread_goals` off the treads get no goal and the robot is
-    left to go through the staircase to the long level beyond it.
+    The goal is on the first level ahead that is long enough to rest on two
+    wheel pairs (`sample_tread_long`), `sample_goal_past` beyond its edge.
+    Shorter treads on the way get no goal: the robot goes through a
+    staircase without stopping.  (Goals on the treads, standing on one
+    wheel pair, were tried: the robot parks astride a step instead.)
     """
+
+    name = 'REACH'
 
     def __init__(self, pm: PlannerModel, config, state0):
         m = config.mpc
         self.pm = pm
-        f0 = pm.features(state0)
-        d0 = float(f0['d'])
+        d0 = float(pm.features(state0)['d'])
         stand = config.robot.wheel_radius + config.robot.triplet_radius
         # Resting on two wheel pairs the hub is half a cluster radius lower.
         self.drop_4wd = 0.5 * config.robot.triplet_radius
@@ -543,30 +297,18 @@ class ReachCost:
         edges = [(a0, z1) for (a0, z0), (a1, z1)
                  in zip(pm.profile[:-1], pm.profile[1:])
                  if a1 - a0 < 1e-9 and a0 > d0 - 0.05]
-        if not edges:
-            raise ValueError('no riser or drop ahead of the robot')
-        self.goals = []
-        skipped = 0
         for k, (a0, z1) in enumerate(edges):
             room = edges[k + 1][0] - a0 if k + 1 < len(edges) else math.inf
             if room >= m.sample_tread_long:
-                z = z1 + stand - (self.drop_4wd if m.sample_goal_4wd else 0.0)
-                self.goals.append(Goal('TOP', a0, z1, a0 + m.sample_goal_past,
-                                       z, z1 + stand, 0.25, True, 1 + skipped))
                 break
-            if not m.sample_tread_goals:
-                skipped += 1
-                continue
-            self.goals.append(Goal(f'TREAD{k + 1}', a0, z1, a0 + 0.5 * room,
-                                   z1 + stand, z1 + stand,
-                                   max(0.03, 0.5 * room - 0.04), False))
-        if not self.goals:
-            raise ValueError('no level ahead is long enough to rest on')
-        self.goals[-1].final = True
-        if len(self.goals) == 1:
-            self.goals[0].name = 'REACH'
-        self.pause = m.sample_tread_pause
-        self.index = 0
+        else:
+            raise ValueError('no level ahead of the robot is long enough '
+                             'to rest on')
+        self.steps = k + 1             # edges to cross on the way
+        self.d_edge, self.level = a0, z1
+        self.d_goal = a0 + m.sample_goal_past
+        self.z_2wd = z1 + stand
+        self.z_goal = self.z_2wd - (self.drop_4wd if m.sample_goal_4wd else 0.0)
         self.fall_time = m.sample_fall_time
         self.p = m.sample_smooth
         self.w_goal = m.sample_w_goal
@@ -582,57 +324,28 @@ class ReachCost:
         self._rest = 0.0
 
     @property
-    def goal(self) -> Goal:
-        return self.goals[self.index]
-
-    @property
-    def name(self) -> str:
-        return self.goal.name
-
-    @property
-    def d_goal(self) -> float:
-        return self.goal.d
-
-    @property
-    def z_goal(self) -> float:
-        return self.goal.z
-
-    @property
     def done(self) -> bool:
-        return self.goal.final and self._rest >= 0.2
+        return self._rest >= 0.2
 
     def _abs(self, x):
         return np.sqrt(x * x + self.p * self.p) - self.p
 
-    def stance(self, f, goal: Goal | None = None):
+    def stance(self, f):
         """'2WD' or '4WD' when the hub is at a standing height above the
         goal's level, else None."""
-        g = goal or self.goal
-        if abs(f['z'] - g.z_2wd) < 0.015:
+        if abs(f['z'] - self.z_2wd) < 0.015:
             return '2WD'
-        if abs(f['z'] - (g.z_2wd - self.drop_4wd)) < 0.015:
+        if abs(f['z'] - (self.z_2wd - self.drop_4wd)) < 0.015:
             return '4WD'
         return None
 
     def advance(self, state, T: float):
+        """Count the time the robot has been at rest at the goal."""
         f = self.pm.features(state)
-        g = self.goal
-        calm = (abs(f['theta']) < 0.12 and abs(f['d_dot']) < 0.08
-                and abs(f['theta_dot']) < 0.4)
-        if g.final:
-            there = self.stance(f) is not None and abs(f['d'] - g.d) < g.tol
-            self._rest = self._rest + T if there and calm else 0.0
-            return
-        # A tread: there on one wheel pair, and (with a pause) at rest.
-        there = self.stance(f) == '2WD' and abs(f['d'] - g.d) < g.tol
-        if self.pause <= 0.0:
-            ok = there
-        else:
-            self._rest = self._rest + T if there and calm else 0.0
-            ok = self._rest >= self.pause
-        if ok:
-            self.index += 1
-            self._rest = 0.0
+        at_rest = (self.stance(f) is not None and abs(f['d'] - self.d_goal) < 0.25
+                   and abs(f['theta']) < 0.12 and abs(f['d_dot']) < 0.08
+                   and abs(f['theta_dot']) < 0.4)
+        self._rest = self._rest + T if at_rest else 0.0
 
     def terms(self, states, u):
         """The cost terms of each rollout step, by name (for traces)."""

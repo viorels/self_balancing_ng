@@ -29,12 +29,14 @@ terrain probe ─► TerrainMap (ground profile, risers and drops, hub located o
 | `controllers/terrain_map.py` | Ground profile from the probe scans; hub position located against the terrain |
 | `controllers/step_planner.py` | `StepPlanner` (statically balanced step plans) and `ManoeuvreExecutor` (runs them on what the robot does) |
 | `controllers/mass_estimator.py` | Body mass scale from the hub torque; the model, its equilibria and the step plans follow it |
-| `controllers/triplet_planner.py` | Event layer: per-side hub references, 4WD/2WD transitions, emergency flip; also the older hand-written step manoeuvres (`stair_strategy = 'legacy'`) |
+| `controllers/triplet_planner.py` | Event layer: per-side hub references, 4WD/2WD transitions, emergency flip |
+| `controllers/sampling_planner.py` | Experimental: predictive sampling on the full MuJoCo scene (see "Sampling planner") |
 | `controllers/mpc_plant.py` | The original flat-ground model with two modes; kept as the regression reference and used while a flip runs |
 | `tools/run_headless.py` | Scripted scenarios without the viewer (flat, stairs, curbs, ramps, the mixed course); `--sweep` for success rates; `--friction`, `--mass-scale` to perturb the simulated plant only |
 | `tools/validate_mpc_plant.py` | Both models against MuJoCo, per contact mode, and with the body mass scaled |
 | `tools/validate_terrain_map.py` | The terrain map against the configured geometry |
 | `tools/plan_step.py` | Print a step plan and replay it in the simulator; fails unless the replay stays on the plan |
+| `tools/sample_step.py` | A step or a staircase taken by the sampling planner alone; `--view` to watch it |
 | `tribot_sim.py --terrain NAME` | The viewer on any of the demo terrains (see `docs/DEPLOYMENT.md`) |
 | `robot.py` (`_probe_terrain`) | Forward-looking terrain probe (ToF model): ground height every centimetre up to 0.8 m ahead of the hub |
 
@@ -132,30 +134,29 @@ spikes to about 2 ms.
   (the first phase of a step leans it 18°), and the model follows it in
   steps of 2.5%.
 
-While a flip or one of the legacy step manoeuvres runs, the frozen
-flat-ground model is used as before (they are tuned against it).
+While a flip runs, the frozen flat-ground model is used (the flip is
+tuned against it).
 
 ## Terrain map (`terrain_map.py`)
 
 Probe scans are accumulated into a height grid (5 mm cells) plus an
 explicit list of vertical edges (risers and drops), and the hub is located
-on it. Wheel odometry cannot hold a position over a step: on the legacy
-manoeuvres the wheels spin against the riser and odometry runs 0.3 to 5 m
-ahead of the robot. So while an edge is in view the hub's motion is read
+on it. Wheel odometry cannot hold a position over a step: a wheel that
+spins against a riser runs odometry far ahead of the robot (0.3 to 5 m
+with the earlier hand-written manoeuvres). So while an edge is in view the hub's motion is read
 off the terrain itself (an edge that shifts 3 cm between two scans means
 the hub moved 3 cm), and edges already in the map pull out the remaining
 error. Without an edge in view the map dead-reckons from wheel odometry
 plus the leg angle.
 
-`tools/validate_terrain_map.py`, worst case over every scan of ten runs
-(planned steps up and down, a curb, the legacy manoeuvres, ramps of 10°
-and 15°, a ramp into stairs), relative to the hub: risers and drops
-located within 8 mm, ground height within 4 mm, ramp slope within 0.1°,
-ramp ends within 1 cm. The absolute position is not held: dead reckoning
-drifts 3 to 5 cm through planned steps, about 6 cm over 4 m of ramp, and
-5 to 6 m where the legacy manoeuvres spin the wheels.
+`tools/validate_terrain_map.py`, worst case over every scan of eight
+runs (planned steps up and down, a curb, ramps of 10° and 15°, a ramp
+into stairs), relative to the hub: risers and drops located within 7 mm,
+ground height within 4 mm, ramp slope within 0.1°, ramp ends within
+9 mm. The absolute position is not held: dead reckoning drifts 2 to 6 cm
+through planned steps and 6 to 7 cm over 4 m of ramp.
 
-## Planned steps (`step_planner.py`, `stair_strategy = 'planned'`)
+## Planned steps (`step_planner.py`)
 
 Steps are taken in 2WD (a 4WD robot shifts down on the way in). A plan is
 built from the measured riser height, and every reference point in it is
@@ -386,6 +387,11 @@ the nominal mass.
 
 ### What the baseline showed about the old step logic
 
+The hand-written step manoeuvres (4WD lean and roll, 2WD partial flip,
+`stair_strategy = 'legacy'`) and the PID balance controller were removed
+in December 2026; they are in the git history up to commit `6efbbab`.
+What they showed, for the record:
+
 - The cluster plate strikes the stair nose in every sweep of the legacy
   2WD step, because the stance wheel is driven to within 3 cm of the
   riser.
@@ -420,16 +426,58 @@ the nominal mass.
   push, or a step), the planner re-snaps its references and mode once the
   hubs rest near a new 60° multiple.
 
-## Legacy step manoeuvres (`stair_strategy = 'legacy'`)
+## Sampling planner (`sampling_planner.py`, experimental)
 
-The hand-written state machines (4WD lean and roll, 2WD partial flip) are
-still in `triplet_planner.py` and selectable. They steer the MPC through
-override flags (pinned odometry, pinned or pressed drive, forced contact
-model, relaxed limits) and hand the hub torque to a PD during sweeps. The
-baseline below shows why they were replaced: in 2WD the stance wheel is
-driven to within 3 cm of the riser, where the plate cannot clear the nose
-of a 10 cm step, and the manoeuvre lifts off before the weight is on the
-new wheel, so it depends on momentum to stay on the tread.
+A second way to take a step, after DeepMind's MuJoCo MPC, run by
+`tools/sample_step.py`. It is not wired into the controller: the stock
+controller drives to the stance in front of the first riser, and from
+there the sampler drives the actuators directly.
+
+- **Method: predictive sampling.** The plan is a spline of the two inputs
+  `[u_d, u_t]` (3 knots over 0.5 s). Every 10 ms of simulated time, 32
+  noisy copies are rolled out on the full MuJoCo scene (`mujoco.rollout`)
+  from the current state, and the cheapest becomes the plan. Nothing
+  inside a rollout is closed-loop; feedback comes from replanning.
+- **Cost: a goal and a balance term, no path** (`ReachCost`). The goal is
+  the centre of mass 25 cm beyond the edge of the first level long enough
+  to rest on two wheel pairs, with the hub at its resting height there.
+  The balance term is the distance of the capture point (centre of mass
+  plus 0.2 s of its velocity) from the support, the span between the
+  wheels on the ground. Small costs on body tilt, speed, cluster spin and
+  torque complete it. Distances use a smooth absolute value.
+- **Left/right corrections** (`SideSync`): the sampler commands both sides
+  equally, so the controller's yaw PI and hub difference PD run on top.
+  Without them the two clusters drift 120° apart within seconds.
+
+Results (10 sampler seeds per case, no falls unless stated):
+
+| Case | Success | Time |
+|---|---|---|
+| 10 cm riser | 10 of 10 | 1.6 to 4.1 s |
+| 10 cm drop | 9 of 10 | 1.3 to 3.1 s |
+| 4 steps up, 20 cm treads | 10 of 10 | 5.3 to 22.5 s for the flight |
+| 2 steps down, 20 cm treads | 10 of 10 | 1.4 to 2.1 s for the flight |
+
+With a 0.3 s horizon (before the staircase runs showed it too short): a
+5 cm riser 7 of 10, 12 cm 10 of 10, 15 cm 9 of 10 (one fall), body 10%
+lighter 6 of 10, 10% heavier 9 of 10, friction 0.5 7 of 10. The misses
+balance against the riser and never start the climb.
+
+Limits:
+
+- **It plans from the simulator's true state on the exact terrain**, with
+  the nominal model. It is an upper bound, not a controller for the robot.
+- **Not real time:** 70 to 86 ms per plan on 7 threads, 7 to 9 times
+  slower than real time. No planner time step coarser than the
+  simulator's passed `sample_step.py --check-model`.
+- **Every run ends resting on two wheel pairs (4WD).** Standing on one
+  pair on a 20 cm tread was not achieved (0 of 10): the robot parks
+  astride the step, which is statically stable.
+- **It keeps injecting torque noise at rest**; the one drop miss was a
+  body tipped 14° at the final check after it had come to rest.
+- Tried and removed: costs that follow the static step plan or its key
+  poses with a 0.8 s horizon (no completed step), and a cost rewarding a
+  wheel on the next level (the robot holds a wheel up and stalls).
 
 ## Sign conventions for outputs
 
@@ -471,11 +519,6 @@ convention: `left = u_d/2 − corr`, `right = u_d/2 + corr`.
 - **Plan time.** 0.1 to 0.6 s per riser height and mass bin depending on
   machine load (cached), about 1 s more with `plan_dynamic`; the
   simulation does not charge for it.
-- **The legacy step code is still in the tree.** `stair_strategy`
-  defaults to `'planned'`; `--set mpc.stair_strategy=legacy` selects the
-  old manoeuvres for comparison. The acceleration limit, the edge guard
-  and the mass estimate apply to the planned strategy only, so the
-  legacy baseline is unchanged.
 - No EKF, and no embedded code generation.
 
 ## Tuning knobs (`config.py`, `MPCConfig`)

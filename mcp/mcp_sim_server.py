@@ -164,7 +164,7 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "section": {"type": "string", "description": "Config section (e.g. 'lqr', 'motor', 'plant', 'pid')"},
+                    "section": {"type": "string", "description": "Config section (e.g. 'lqr', 'motor', 'plant', 'mpc')"},
                     "key":     {"type": "string", "description": "Field name within the section"},
                     "value":   {"description": "New value (number, list, bool, string)"},
                 },

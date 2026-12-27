@@ -17,7 +17,7 @@ Design notes
   The sim loop merges these under a "ctrl/" prefix for PlotJuggler.
 
 * `set_lean()` and `set_triplet_state()` have default no-op implementations
-  so controllers that don't support them (PID) don't need stubs.
+  so controllers that don't support them don't need stubs.
 
 * Properties `triplet_torque_L/R`, `desired_lean`, `target_pitch` are
   exposed as properties with safe defaults so the sim loop and triplet
@@ -44,7 +44,7 @@ class StateReference:
 
 class BalanceControllerBase(ABC):
     """
-    Base class for all balance controllers (PID, LQR, MPC, …).
+    Base class for all balance controllers (LQR, MPC, …).
 
     Subclasses MUST implement:
         update()          — compute one control tick

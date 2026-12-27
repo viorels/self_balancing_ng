@@ -21,7 +21,6 @@ from controllers.triplet_controller import (
     compute_triplet_from_pitch,
 )
 from controllers.base import StateReference
-from controllers.control_pid import BalanceController
 from controllers.control_lqr import LQRBalanceController
 from controllers.control_mpc import MPCBalanceController
 from controllers.lean_trajectory import LeanTrajectory
@@ -119,7 +118,8 @@ class TribotBalanceBot:
         elif ctrl_type == 'lqr':
             self.controller = LQRBalanceController(config)
         else:
-            self.controller = BalanceController(config)
+            raise ValueError(f"Unknown controller '{config.sim.controller}': "
+                             "choose 'mpc' or 'lqr'")
 
         # Two motors (one per side)
         self.motors = [BrushlessMotorModel(config), BrushlessMotorModel(config)]

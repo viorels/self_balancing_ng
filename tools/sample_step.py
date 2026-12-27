@@ -6,43 +6,36 @@ A step, or a staircase, taken by the sampling planner alone
 The normal controller drives the robot to the stance point in front of a
 riser, a drop or a staircase and holds it there; from the instant it would
 start its own step, the sampling planner drives the actuators directly
-until the robot stands on the far level, and for one more second after
-that.
+until the robot rests on the level beyond, and for one more second after
+that.  The planner is given a goal on that level and a balance term, no
+path; it goes through a staircase without stopping on the treads.
 
 Usage:
-    .venv/bin/python tools/sample_step.py [--height 0.10] [--cost track|waypoint|touch|goal|reach]
-        [--samples N] [--horizon S] [--replan S] [--model-dt S] [--seed N]
-        [--mass-scale K] [--friction MU] [--seeds A-B] [--takeover D]
-        [--steps N] [--tread D] [--through] [--pause S] [--view]
-        [--no-sync] [-v]
+    .venv/bin/python tools/sample_step.py [--height 0.10] [--steps N]
+        [--tread D] [--view] [--seed N] [--seeds A-B] [-v]
+        [--samples N] [--horizon S] [--replan S] [--model-dt S]
+        [--mass-scale K] [--friction MU] [--takeover D] [--no-sync]
+        [--set mpc.sample_...=V] [--check-model]
 
     --height      riser height (m); negative for a drop
-    --cost        reach: a goal beyond the edge and a balance term, no path
-                  (the MuJoCo MPC way; its own sampler settings, see
-                  REACH_SETTINGS).  track / waypoint / touch / goal: the
-                  earlier costs built on the stock controller's step plan
-    --seeds       run several sampler seeds and print one line each
-    --steps       a staircase of N steps (reach cost); with a negative
-                  height the robot starts on top and goes down
+    --steps       a staircase of N steps; with a negative height the robot
+                  starts on top and goes down
     --tread       its tread depth (m, default 0.20)
-    --through     one goal on the level past the staircase: the robot goes
-                  through without stopping.  Without it every tread gets a
-                  goal, standing in 2WD for --pause seconds; in tests the
-                  robot never got to that stance (it parks astride a step)
     --view        watch the run in the MuJoCo viewer: green ball = the goal,
                   red ball on the ground = the capture point; close the
                   window to end
+    --seeds       run several sampler seeds and print one line each
     --takeover    hand over this far (m) before the edge, still driving,
                   instead of at the stance
     --no-sync     without the left/right corrections on top of the sampler
     --mass-scale, --friction   change the SIMULATED plant only: the planner
                   keeps the nominal model
-    --check-model compare a planner rollout with the simulator stepping the
-                  same controls, and exit
+    --check-model compare planner rollouts and the balance geometry with
+                  the simulator, and exit
 
-A run with the reach cost counts if the robot did not fall and ends at
-rest on the far level, upright, within 0.25 m of the goal, on one wheel
-pair (2WD) or on two (4WD); the line printed says which.
+A run counts if the robot did not fall and ends at rest on the far level,
+upright, within 0.25 m of the goal, on one wheel pair (2WD) or on two
+(4WD); the line printed says which.
 
 Exit code 0 if every run ended standing on the far level.
 """
@@ -65,20 +58,8 @@ import run_headless as H                                    # noqa: E402
 from robot_state import DriveMode                           # noqa: E402
 from terrain import terrain_profile                         # noqa: E402
 from controllers.sampling_planner import (                  # noqa: E402
-    PlannerModel, PredictiveSampler, ReachCost, SideSync, StepCost,
-    TrackCost)
+    PlannerModel, PredictiveSampler, ReachCost, SideSync)
 from controllers.step_planner import ExecPhase              # noqa: E402
-
-
-# The sampler as MuJoCo MPC sets it up for its balancing tasks: a short
-# horizon, few knots, few samples, frequent replans.  With a 0.3 s horizon
-# the robot often balanced against the riser and never started the climb
-# (a staircase: 0 of 10); 0.5 s lets a plan reach the next wheel landing.
-# MuJoCo MPC also plans on a coarse time step; here none passed
-# --check-model (4 ms is already 1.3 deg of pitch off after 0.3 s), so the
-# planner keeps the simulator's.
-REACH_SETTINGS = ['mpc.sample_horizon=0.5', 'mpc.sample_knots=3',
-                  'mpc.sample_count=32', 'mpc.sample_replan=0.01']
 
 
 class ViewerClosed(Exception):
@@ -139,11 +120,8 @@ def build(args, seed):
     """Scene with a riser, a drop or a staircase; the robot in 2WD in front
     of it (on top of it, to go down)."""
     np.random.seed(seed)
-    sets = ['mpc.stair_strategy=planned']
-    if args.cost == 'reach':
-        sets += REACH_SETTINGS
-    sets += list(args.set)
-    cfg = H.build_config(dict(controller='mpc', noise=1, flip=1, sets=sets))
+    cfg = H.build_config(dict(controller='mpc', noise=1, flip=1,
+                              sets=list(args.set)))
     t = cfg.terrain
     t.terrain_type = 'box_stairs'
     t.stair_num_steps = args.steps
@@ -155,8 +133,6 @@ def build(args, seed):
     t.stair_descend = args.height < 0.0 and args.steps > 1
     if t.stair_descend:
         t.stair_top_length = 1.0
-    cfg.mpc.sample_tread_pause = args.pause
-    cfg.mpc.sample_tread_goals = not args.through
     # The stock controller only has to reach the stance: let it approach
     # any height the planner under test is asked for.
     cfg.mpc.plan_max_height = max(cfg.mpc.plan_max_height, abs(args.height) + 0.005)
@@ -168,7 +144,6 @@ def build(args, seed):
         cfg.mpc.sample_replan = args.replan
     if args.model_dt:
         cfg.mpc.sample_model_dt = args.model_dt
-    cfg.mpc.sample_cost = args.cost
     spawn_d = 0.0
     if args.height < 0.0:
         spawn_d = (t.stair_start_x + t.stair_num_steps * t.stair_step_depth
@@ -244,28 +219,9 @@ def _run(args, seed, cfg, model, data, robot, profile, spawn_d, d_handover,
         mujoco.mj_getState(model, data, state, pm.spec)
         return state
 
-    d_goal = None
-    if cfg.mpc.sample_cost == 'reach':
-        # Goal and balance only: nothing of the stock controller's plan.
-        cost = ReachCost(pm, cfg, read_state())
-        last = cost.goals[-1]
-        h = last.level - H.ground_at(profile, float(pm.features(state)['d']))
-        z_done, d_goal = last.z, last.d
-    else:
-        plan = robot.controller.executor.plan
-        geo = plan.geometry
-        h = geo.h
-        if cfg.mpc.sample_cost == 'track':
-            cost = TrackCost(pm, cfg, plan, read_state())
-            # Start from the plan's own torques.
-            sampler.P = cost.feedforward(sampler.tau)
-            sampler.t0 = float(data.time)
-        else:
-            cost = StepCost(pm, cfg, h, plan.phases[0].theta_end,
-                            plan.phases[1].theta_end, geo.lam_touch,
-                            geo.wheel_dx, read_state(), kind=cfg.mpc.sample_cost)
-        z_done = float(cost.ref[-1, 3]) if cfg.mpc.sample_cost == 'track' \
-            else cost.waypoints[-1].z
+    # A goal and a balance term: nothing of the stock controller's plan.
+    cost = ReachCost(pm, cfg, read_state())
+    h = cost.level - H.ground_at(profile, float(pm.features(state)['d']))
     dt = cfg.sim.timestep
     replan = cfg.mpc.sample_replan
     t0 = float(data.time)
@@ -273,8 +229,7 @@ def _run(args, seed, cfg, model, data, robot, profile, spawn_d, d_handover,
     first = True
     tilt = 0.0
     t_done = None
-    marks = []                      # (time, waypoint) as each one is reached
-    t_goal = t0                     # when the cost last moved on
+    marks = []                      # (time, event)
     fell = False
     wall0 = time.perf_counter()
     log = []
@@ -282,14 +237,7 @@ def _run(args, seed, cfg, model, data, robot, profile, spawn_d, d_handover,
         t = float(data.time)
         if t >= next_plan - 1e-9:
             s = read_state()
-            idx, name_before = cost.index, cost.name
             cost.advance(s, replan)
-            if cost.index != idx:
-                marks.append((t - t0, name_before))
-                t_goal = t
-                if view is not None:
-                    print(f"t={t:.1f} s: {name_before} reached, next "
-                          f"{cost.name}", flush=True)
             # The first plan starts from nothing: let it converge.
             sampler.plan(t, s, cost, iterations=20 if first else 1)
             first = False
@@ -307,14 +255,11 @@ def _run(args, seed, cfg, model, data, robot, profile, spawn_d, d_handover,
         f = pm.features(read_state())
         tilt = max(tilt, abs(float(f['theta'])))
         if view is not None:
-            marks_3d = []
-            if d_goal is not None:
-                b = pm.balance(f, cfg.mpc.sample_fall_time)
-                cap = float(b['com'] + cfg.mpc.sample_fall_time * b['com_dot'])
-                marks_3d = [((-cost.d_goal, 0.0, cost.z_goal), 0.02, (0.1, 0.8, 0.2)),
-                            ((-cap, 0.0, float(pm.ground(cap)) + 0.01), 0.012,
-                             (0.9, 0.15, 0.1))]
-            view.frame(marks_3d)
+            b = pm.balance(f, cfg.mpc.sample_fall_time)
+            cap = float(b['com'] + cfg.mpc.sample_fall_time * b['com_dot'])
+            view.frame([((-cost.d_goal, 0.0, cost.z_goal), 0.02, (0.1, 0.8, 0.2)),
+                        ((-cap, 0.0, float(pm.ground(cap)) + 0.01), 0.012,
+                         (0.9, 0.15, 0.1))])
         if args.verbose and int(round((t - t0) / dt)) % 50 == 0:
             b = pm.balance(f, cfg.mpc.sample_fall_time)
             log.append((t - t0, cost.name, float(f['d']), float(f['z']),
@@ -327,11 +272,8 @@ def _run(args, seed, cfg, model, data, robot, profile, spawn_d, d_handover,
             break
         if t_done is not None and (t - t0) - t_done > 1.0:
             break
-        if args.until and cost.name == args.until.upper():
-            break
-        # Each goal has `sample_timeout` to be reached.
-        if t - t_goal > (cfg.mpc.sample_timeout
-                         * getattr(getattr(cost, 'goal', None), 'steps', 1) + 1.0):
+        # `sample_timeout` for each edge on the way to the goal.
+        if t - t0 > cfg.mpc.sample_timeout * cost.steps + 1.0:
             break
     wall = time.perf_counter() - wall0
     s_end = read_state()
@@ -339,25 +281,13 @@ def _run(args, seed, cfg, model, data, robot, profile, spawn_d, d_handover,
                          else abs(s_end[pm.i_phi[0]] - s_end[pm.i_phi[1]]))
     f = pm.features(read_state())
     d_final = float(f['d'])
-    z_goal = H.ground_at(profile, spawn_d) + h
-    stance = cost.stance(f, cost.goals[-1]) if d_goal is not None else None
+    stance = cost.stance(f)
     standing = (not fell and t_done is not None
-                and abs(H.ground_at(profile, d_final) - z_goal) < 0.01
-                and abs(float(f['theta'])) < 0.2
-                and (stance is not None if d_goal is not None
-                     else abs(float(f['z']) - z_done) < 0.02)
-                and (d_goal is None or abs(d_final - d_goal) < 0.25))
+                and abs(H.ground_at(profile, d_final) - cost.level) < 0.01
+                and abs(float(f['theta'])) < 0.2 and stance is not None
+                and abs(d_final - cost.d_goal) < 0.25)
     sim_time = float(data.time) - t0
     sampler.close()
-    if args.until:
-        # Only the phases before `until` were asked for.
-        reached = cost.name == args.until.upper() and not fell
-        return dict(ok=reached, fell=fell, t_done=sim_time if reached else None,
-                    tilt=math.degrees(tilt), marks=marks,
-                    plan_ms=sampler.total_ms / max(sampler.plans, 1),
-                    rtf=wall / max(sim_time, 1e-9), h=h, log=log, apart=apart,
-                    view=view,
-                    why='' if reached else ('fell' if fell else 'not reached'))
     if stance:
         marks.append((sim_time, 'ends in ' + stance))
     return dict(ok=standing, fell=fell, t_done=t_done, tilt=math.degrees(tilt),
@@ -366,10 +296,8 @@ def _run(args, seed, cfg, model, data, robot, profile, spawn_d, d_handover,
                 view=view,
                 why='' if standing else (
                     'fell' if fell else
-                    f'stopped before {cost.name}' if t_done is None
-                    and getattr(args, 'steps', 1) > 1
-                    else 'not finished' if t_done is None
-                    else 'not standing on the far level'))
+                    'not finished' if t_done is None
+                    else 'not standing at rest on the far level'))
 
 
 def check_model(args):
@@ -459,19 +387,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--height', type=float, default=0.10)
-    ap.add_argument('--cost', choices=('track', 'waypoint', 'touch', 'goal',
-                                       'reach'), default='track')
     ap.add_argument('--steps', type=int, default=1,
-                    help='number of steps: more than one makes a staircase '
-                         '(reach cost)')
+                    help='number of steps: more than one makes a staircase')
     ap.add_argument('--tread', type=float, default=0.20,
                     help='tread depth of a staircase (m)')
-    ap.add_argument('--pause', type=float, default=0.5,
-                    help='s at rest in 2WD on each tread before going on '
-                         '(0: no stop)')
-    ap.add_argument('--through', action='store_true',
-                    help='no goals on the treads: one goal on the level past '
-                         'the staircase, no stop on the way')
     ap.add_argument('--view', action='store_true',
                     help='show the run in the MuJoCo viewer (one seed)')
     ap.add_argument('--samples', type=int, default=0)
@@ -483,26 +402,21 @@ def main():
     ap.add_argument('--mass-scale', type=float, default=1.0)
     ap.add_argument('--friction', type=float, default=None)
     ap.add_argument('--set', action='append', default=[],
-                    help='config override, e.g. --set mpc.sample_w_pos=50')
+                    help='config override, e.g. --set mpc.sample_w_balance=50')
     ap.add_argument('--no-sync', dest='sync', action='store_false',
                     help='leave out the left/right corrections (yaw PI and '
                          'hub difference PD) that run on top of the sampler')
     ap.add_argument('--takeover', type=float, default=0.0,
                     help='hand over to the sampler when the hub is this far '
                          '(m) before the edge, still driving, instead of at '
-                         'the stance (reach cost)')
+                         'the stance')
     ap.add_argument('--check-model', action='store_true')
-    ap.add_argument('--until', default=None,
-                    help="stop when this phase begins (track cost: 'rise' "
-                         "measures the sweep and the weight transfer only)")
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
 
     if args.check_model:
         sys.exit(0 if check_model(args) else 1)
 
-    if args.steps > 1 and args.cost != 'reach':
-        ap.error('a staircase (--steps) needs --cost reach')
     seeds = [args.seed]
     if args.seeds and not args.view:
         a, b = args.seeds.split('-')

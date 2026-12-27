@@ -54,6 +54,9 @@ Headless checks (no viewer needed):
 .venv/bin/python tools/run_headless.py terrain --sweep   # success rates over seeds, speeds, start modes
 .venv/bin/python tools/run_headless.py course --mode 4wd # ramp, curb and stairs in one run
 .venv/bin/python tools/plan_step.py --height 0.10        # print a step plan and replay it
+.venv/bin/python tools/sample_step.py --height 0.10 --view            # sampling planner on a curb, in the viewer
+.venv/bin/python tools/sample_step.py --height 0.10 --steps 4 --view  # ... on a 4-step staircase
+.venv/bin/python tools/sample_step.py --height 0.10 --seeds 0-9       # ... success over ten sampler seeds
 ```
 
 ## Running
@@ -140,7 +143,5 @@ To rebuild from scratch, delete `.venv/` and repeat the setup steps.
 
 ## Notes
 
-- `old/` contains legacy PyBullet and pygame scripts. They are not part of the
-  current setup and their dependencies are intentionally not installed.
 - Headless machines can run MuJoCo physics, but `tribot_sim.py` always opens
   the viewer, so it needs a display or a virtual framebuffer such as Xvfb.

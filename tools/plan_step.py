@@ -50,7 +50,7 @@ def replay(height, speed, mode, seed, sets=()):
     """Run the planned step on a single riser or drop; returns a report dict."""
     np.random.seed(seed)
     cfg = H.build_config(dict(controller='mpc', noise=1, flip=1,
-                              sets=['mpc.stair_strategy=planned'] + list(sets)))
+                              sets=list(sets)))
     t = cfg.terrain
     t.terrain_type = 'box_stairs'
     t.stair_num_steps = 1

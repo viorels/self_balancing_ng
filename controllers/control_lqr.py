@@ -11,7 +11,7 @@ matrix K is computed by solving the continuous algebraic Riccati equation
 
     u = -K @ (x - x_ref)
 
-with torque clamping and yaw damping identical to the PID controller,
+with torque clamping and yaw damping as in the earlier PID controller,
 plus the same sensor-to-actuator delay pipeline for realism.
 
 Inputs:  measured pitch, gyro rate, forward position, yaw rate

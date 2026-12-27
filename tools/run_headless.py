@@ -28,7 +28,10 @@ Groups:            all (flat + stairs), flat, terrain
 A terrain scenario succeeds when the robot has not fallen, stands where the
 scenario ends (on the top, or back on the floor behind the obstacle) and
 has not run away (RAN: further along than the commanded speed allows).
-Exit code 1 if any run fell or missed its goal.
+A flat scenario succeeds when the robot has not fallen and has not run
+away (RAN: more than 1 m further from its start than it was commanded to
+drive).
+Exit code 1 if any run fell, ran away or missed its goal.
 
 Sweep:
     .venv/bin/python tools/run_headless.py stairs --sweep [--seeds 0-19]
@@ -128,42 +131,27 @@ def default_duration(scenario, speed, cfg, base):
     """Run long enough to reach the scenario's goal at the commanded speed."""
     v = max(speed, 0.1)
     n = cfg.terrain.stair_num_steps
-    if cfg.mpc.stair_strategy == 'planned':
-        # A planned step is statically balanced and takes about 9 s.
-        if scenario == 'stairs':
-            return max(base, 12.0 + 10.0 * n)
-        if scenario == 'curb':
-            return max(base, 20.0)
-        if scenario == 'stairs_down':
-            return max(base, 14.0 + 10.0 * n)
-        if scenario == 'stairs_updown':
-            return max(base, 16.0 + 20.0 * n + 4.0 / v)
-        if scenario == 'rampstairs':
-            t = cfg.terrain
-            return max(base, 14.0 + 10.0 * n + 1.5 * (
-                t.ramp_start_x + t.ramp_length + t.ramp_plateau_length) / v)
-        if scenario == 'course':
-            # Curb up and down, n steps up and n down, and the way between.
-            length = terrain_profile(cfg)[-2][0]
-            return max(base, 14.0 + 10.0 * (2 + 2 * n) + 2.0 * length / v)
-    if scenario == 'course':
-        return max(base, 20.0 + 1.5 * terrain_profile(cfg)[-2][0] / v)
+    # A planned step is statically balanced: allow about 10 s for each.
     if scenario == 'stairs':
-        return max(base, 14.0)
+        return max(base, 12.0 + 10.0 * n)
     if scenario == 'curb':
-        return max(base, 10.0)
+        return max(base, 20.0)
     if scenario == 'stairs_down':
-        return max(base, 12.0)
+        return max(base, 14.0 + 10.0 * n)
     if scenario == 'stairs_updown':
-        return max(base, 22.0)
+        return max(base, 16.0 + 20.0 * n + 4.0 / v)
+    if scenario == 'rampstairs':
+        t = cfg.terrain
+        return max(base, 14.0 + 10.0 * n + 1.5 * (
+            t.ramp_start_x + t.ramp_length + t.ramp_plateau_length) / v)
+    if scenario == 'course':
+        # Curb up and down, n steps up and n down, and the way between.
+        length = terrain_profile(cfg)[-2][0]
+        return max(base, 14.0 + 10.0 * (2 + 2 * n) + 2.0 * length / v)
     if scenario in ('ramp4', 'ramp2'):
         t = cfg.terrain
         dist = t.ramp_start_x + 2.0 * t.ramp_length + t.ramp_plateau_length + 0.6
         return max(base, 5.0 + 1.3 * dist / v)
-    if scenario == 'rampstairs':
-        t = cfg.terrain
-        return max(base, 15.0 + 1.3 * (t.ramp_start_x + t.ramp_length
-                                       + t.ramp_plateau_length) / v)
     return base
 
 
@@ -235,6 +223,13 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
 
     push_force = 0.0
     push_until = -1.0
+    v_cmd_now = 0.0      # the velocity command in force
+    cmd_travel = 0.0     # distance the robot has been commanded to drive
+
+    def set_v(v):
+        nonlocal v_cmd_now
+        v_cmd_now = v
+        ctrl.set_velocity_command(v)
 
     def do_push(impulse, dur=0.05):
         def f(t):
@@ -244,14 +239,14 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         return f
 
     if scenario in ('drive4', 'drive2'):
-        events += [(1.0, lambda t: ctrl.set_velocity_command(0.5)),
-                   (3.0, lambda t: ctrl.set_velocity_command(0.0)),
+        events += [(1.0, lambda t: set_v(0.5)),
+                   (3.0, lambda t: set_v(0.0)),
                    (4.0, lambda t: ctrl.set_yaw_rate(1.0)),
                    (5.0, lambda t: ctrl.set_yaw_rate(0.0))]
     elif scenario == 'transition':
         events += [(1.0, lambda t: robot.toggle_drive_mode()),
-                   (3.5, lambda t: ctrl.set_velocity_command(0.3)),
-                   (5.0, lambda t: ctrl.set_velocity_command(0.0)),
+                   (3.5, lambda t: set_v(0.3)),
+                   (5.0, lambda t: set_v(0.0)),
                    (6.0, lambda t: robot.toggle_drive_mode())]
     elif scenario == 'push4':
         events += [(1.0, do_push(1.5)), (3.0, do_push(-1.5)), (5.0, do_push(2.5))]
@@ -260,7 +255,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
     elif scenario == 'flip':
         events += [(1.5, do_push(push_ns, 0.05))]
     elif scenario in TERRAIN:
-        events += [(1.0, lambda t: ctrl.set_velocity_command(speed))]
+        events += [(1.0, lambda t: set_v(speed))]
 
     dt = cfg.sim.timestep
     n_steps = int(duration / dt)
@@ -286,7 +281,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
     t_past = None            # course: time the far end was passed
     t_step0 = None           # start of the planned step in progress
     step_times = []          # durations of the planned steps completed
-    prev_phase = (0, 0, 0, 0)
+    prev_phase = (0, 0)
     for i in range(n_steps):
         t = i * dt
         while events and events[0][0] <= t:
@@ -294,10 +289,10 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         if hold_d is not None:
             if hold_t0 is None and -float(data.qpos[0]) >= hold_d:
                 hold_t0 = t
-                ctrl.set_velocity_command(0.0)
+                set_v(0.0)
             elif hold_t0 is not None and t - hold_t0 >= 2.0:
                 hold_err = abs(ctrl.target_position - robot.state.position)
-                ctrl.set_velocity_command(speed)
+                set_v(speed)
                 hold_d = None
         data.xfrc_applied[body, :] = 0.0
         if t < push_until:
@@ -312,6 +307,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
             been_over = d_now >= goal[1] and \
                 ground_at(profile, d_now) >= z_top - 0.01
         peak_pitch = max(peak_pitch, abs(s.true_pitch))
+        cmd_travel += abs(v_cmd_now) * dt
         min_x = min(min_x, float(data.qpos[0]))
         max_z = max(max_z, float(data.qpos[2]))
         if max(abs(v) for v in robot.actual_torques) > 0.98 * cfg.motor.max_torque:
@@ -333,19 +329,15 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
                 if t - t_past >= 2.0:
                     break
         tel = ctrl.get_telemetry()
-        phase = (int(tel.get('step_phase', 0)), int(tel.get('step2_phase', 0)),
-                 int(tel.get('flip_phase', 0)), int(tel.get('exec_phase', 0)))
-        # A manoeuvre starts when the 4WD roll (StepPhase.ROLL), the 2WD
-        # sweep (Step2Phase.ROTATE) or a planned step (ExecPhase.SWEEP)
-        # begins; a flip when FlipPhase.FLIPPING.
-        n_man += (phase[0] == 2 and prev_phase[0] != 2)
+        phase = (int(tel.get('flip_phase', 0)), int(tel.get('exec_phase', 0)))
+        # A manoeuvre starts when a planned step (ExecPhase.SWEEP) begins;
+        # a flip when FlipPhase.FLIPPING.
         n_man += (phase[1] == 2 and prev_phase[1] != 2)
-        n_man += (phase[3] == 2 and prev_phase[3] != 2)
-        n_flip += (phase[2] == 2 and prev_phase[2] != 2)
+        n_flip += (phase[0] == 2 and prev_phase[0] != 2)
         # Duration of each planned step: SWEEP start to the end of RISE.
-        if phase[3] == 2 and prev_phase[3] != 2:
+        if phase[1] == 2 and prev_phase[1] != 2:
             t_step0 = t
-        if prev_phase[3] == 4 and phase[3] != 4 and t_step0 is not None:
+        if prev_phase[1] == 4 and phase[1] != 4 and t_step0 is not None:
             step_times.append(t - t_step0)
             t_step0 = None
         prev_phase = phase
@@ -353,7 +345,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
             log.append((t, math.degrees(s.true_pitch), s.position,
                         tel.get('u_drive', 0.0), tel.get('u_triplet', 0.0),
                         tel.get('mode_4wd', -1),
-                        tel.get('step_phase', -1) + 10 * tel.get('step2_phase', 0),
+                        tel.get('exec_phase', 0),
                         math.degrees(s.triplet_angle_L),
                         math.degrees(s.triplet_angle_R),
                         float(data.qpos[0]), float(data.qpos[2]),
@@ -374,8 +366,12 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         reached = d_final >= goal[1] and z_ground <= 0.01
     # Out of control: further along than the commanded speed allows (a
     # robot that tumbles over an obstacle and races off has not passed).
-    runaway = scenario in TERRAIN and \
-        d_final - spawn_d > speed * max(0.0, ticks * dt - 1.0) + 0.5
+    # On the flat: more than 1 m further from the start than it was told
+    # to drive (pushes and a flip move it a few tenths of a metre).
+    if scenario in TERRAIN:
+        runaway = d_final - spawn_d > speed * max(0.0, ticks * dt - 1.0) + 0.5
+    else:
+        runaway = abs(d_final - spawn_d) > cmd_travel + 1.0
     result = {
         'scenario': scenario,
         'fell': fell,
@@ -538,7 +534,7 @@ def main():
                     help='ramp angle (deg) for ramp scenarios (default: config)')
     ap.add_argument('--log-dt', type=float, default=0.1, help='verbose log period (s)')
     ap.add_argument('--set', action='append', default=[],
-                    help='override config, e.g. --set mpc.step_lean_margin=-0.05')
+                    help='override config, e.g. --set mpc.plan_rate=0.5')
     ap.add_argument('--seed', type=int, default=None,
                     help='seed the sensor-noise RNG (reproducible runs)')
     ap.add_argument('--friction', type=float, default=None,
@@ -577,7 +573,7 @@ def main():
         ok_all &= ok
         tag = 'FELL' if res['fell'] else (
             'OK ' if ok else ('RAN ' if res['runaway'] else 'MISS'))
-        extra = ''
+        extra = f"moved={res['d_final']:+.2f}m "
         if name in TERRAIN:
             extra = (f"d={res['d_final']:+.2f}m ground={res['z_ground']:.3f}m "
                      f"max_z={res['max_z']:.3f}m "

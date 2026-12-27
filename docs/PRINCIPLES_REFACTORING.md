@@ -84,7 +84,6 @@ self_balancing_ng/
 ├── controllers/
 │   ├── __init__.py            # create_controller() factory
 │   ├── base.py                # BalanceControllerBase (ABC)
-│   ├── control_pid.py         # PIDBalanceController
 │   ├── control_lqr.py         # LQRBalanceController
 │   ├── control_mpc.py         # MPCBalanceController (default)
 │   ├── mpc_plant.py           # planar model, linearisation

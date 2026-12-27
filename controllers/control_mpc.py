@@ -7,7 +7,7 @@ Architecture (see docs/MPC_CONTROLLER.md):
                              hub located against the terrain features
   steps    (StepPlanner,     one statically balanced plan per riser or
             ManoeuvreExecutor)  drop, run phase by phase on what the robot
-                             actually does (stair_strategy = 'planned')
+                             actually does
   mass     (BodyScaleEstimator)  body mass scale from the hub torque; the
                              model and the step plans follow it
   planner  (TripletPlanner)  drive-mode transitions, DCM flip trigger,
@@ -59,7 +59,7 @@ from .mpc_plant import (
 from .mpc_qp import MPCQP
 from .step_planner import ManoeuvreExecutor, StepPlanner
 from .terrain_map import HubOdometry, TerrainMap
-from .triplet_planner import TripletPlanner, FlipPhase, StepPhase
+from .triplet_planner import TripletPlanner
 
 _PI_3 = math.pi / 3.0
 
@@ -125,7 +125,7 @@ class MPCBalanceController(BalanceControllerBase):
         self.hub_odom = HubOdometry(config.robot.triplet_radius)
         self._last_scan = None
         self.x_map = 0.0
-        self.edge_guard = m.edge_guard and m.stair_strategy == 'planned'
+        self.edge_guard = m.edge_guard
         self.guard_reach = m.edge_guard_reach
         self.guard_margin = m.edge_guard_margin
         self.guard_clearance = m.edge_guard_clearance
@@ -135,29 +135,23 @@ class MPCBalanceController(BalanceControllerBase):
         self.guard_gain = m.edge_guard_gain
         self.plan_n_min = m.plan_normal_min
         self.guard_full_accel = m.edge_guard_full_accel
-        # (planned strategy only: the legacy manoeuvres stay as they were
-        # tuned, they are the baseline)
-        self.accel_limit = m.accel_limit if m.stair_strategy == 'planned' else 0.0
+        self.accel_limit = m.accel_limit
         self._v_slew = 0.0
         self._guard = (None, None)
         self._guard_prev = (None, None)
         self.mass_est = None
-        if m.mass_estimate and m.stair_strategy == 'planned':
+        if m.mass_estimate:
             self.mass_est = BodyScaleEstimator(
                 self.params, 1.0 / config.control.control_rate_hz)
         self.mass_bin = m.mass_bin
         self.mass_deadband = m.mass_deadband
-        self.strategy = m.stair_strategy
-        self.executor = None
         self._directive = None
-        if self.strategy == 'planned':
-            self.step_planner = StepPlanner(self.hp, config)
-            self.executor = ManoeuvreExecutor(self.step_planner, config,
-                                              int(m.horizon), float(m.dt_pred))
-            self.planner.terrain_logic = False
-            self.executor.rescale = self._apply_body_scale
-            if self.mass_est is not None:
-                self.executor.mass_ready = lambda: self.mass_est.ready
+        self.step_planner = StepPlanner(self.hp, config)
+        self.executor = ManoeuvreExecutor(self.step_planner, config,
+                                          int(m.horizon), float(m.dt_pred))
+        self.executor.rescale = self._apply_body_scale
+        if self.mass_est is not None:
+            self.executor.mass_ready = lambda: self.mass_est.ready
 
         # --- Limits ---
         self.tau_drive = config.motor.max_torque
@@ -201,17 +195,6 @@ class MPCBalanceController(BalanceControllerBase):
         self._phi_L = self._phi_R = 0.0
         self._phid_L = self._phid_R = 0.0
         self._sim_time = 0.0
-        self._terrain = (float('inf'), 0.0, 0.0)
-
-        # --- Stair step manoeuvre limits ---
-        self.step_pitch_limit = m.step_pitch_limit
-        self.step_drive_limit = m.step_drive_limit
-        self.step_hub_limit = m.step_hub_limit
-        self.step_press_torque = m.step_press_torque
-        self.step_lean_press = m.step_lean_press
-        self.step_lean_damping = m.step_lean_damping
-        self.step_lin_clip = m.step_lin_clip
-        self.step2_press = m.step2_press
         self.theta_soft_limit = m.theta_soft_limit
 
         # --- Model cache ---
@@ -267,7 +250,6 @@ class MPCBalanceController(BalanceControllerBase):
         self._plan_index = 0
         self._lin_point = (None, None)
         self._holding = False
-        self._terrain = (float('inf'), 0.0, 0.0)
         self._slope = 0.0
         self._ltv_cache = None
         self._P_point = None
@@ -282,8 +264,7 @@ class MPCBalanceController(BalanceControllerBase):
             self.mass_est.reset()
             self.hp.set_body_scale(1.0)
             self._trim_cache.clear()
-        if self.executor is not None:
-            self.executor.reset()
+        self.executor.reset()
         self.planner.reset()
 
     def set_velocity_command(self, velocity):
@@ -308,9 +289,6 @@ class MPCBalanceController(BalanceControllerBase):
 
     def set_drive_mode(self, mode: DriveMode):
         self.planner.request_mode(mode, self._sim_time)
-
-    def set_terrain_ahead(self, distance, height, clearance):
-        self._terrain = (distance, height, clearance)
 
     def set_terrain_profile(self, offsets, heights):
         self._probe = (offsets, heights)
@@ -387,9 +365,6 @@ class MPCBalanceController(BalanceControllerBase):
                 "dcm_margin":  float(out.dcm_margin),
                 "t_capture":   float(min(out.t_capture, 9.9)),
                 "transition":  float(out.transitioning),
-                "step_phase":  float(out.step_phase),
-                "step2_phase": float(out.step2_phase),
-                "hold_drop":   float(out.hold_for_drop),
                 "planner_2wd": float(self.planner.mode == DriveMode.TWO_WD),
             })
         return d
@@ -407,8 +382,6 @@ class MPCBalanceController(BalanceControllerBase):
 
     def _select_mode(self, a_L, a_R, out):
         """Pick the contact model for this tick."""
-        if out.force_single_contact:
-            return ContactMode.SINGLE_CONTACT
         both_tied = (abs(a_L) > _PI_3 - self.four_wd_tol
                      and abs(a_R) > _PI_3 - self.four_wd_tol)
         steady_4wd = (self.planner.mode == DriveMode.FOUR_WD
@@ -417,9 +390,9 @@ class MPCBalanceController(BalanceControllerBase):
             return ContactMode.FOUR_WD
         return ContactMode.SINGLE_CONTACT
 
-    def _update_model(self, mode, lam0, theta0, clip=None):
+    def _update_model(self, mode, lam0, theta0):
         """Re-linearise and refresh the terminal cost when needed."""
-        clip = self.lin_clip if clip is None else clip
+        clip = self.lin_clip
         lam0 = float(np.clip(lam0, -clip, clip))
         theta0 = float(np.clip(theta0, -clip, clip))
         if mode == ContactMode.FOUR_WD:
@@ -727,15 +700,6 @@ class MPCBalanceController(BalanceControllerBase):
             lam_raw = -(a_L + 0.5 * wrap120(a_R - a_L))
         else:
             lam_raw = -0.5 * (a_L + a_R)
-        # Leg angle to the FRONT lower wheel, the pivot of a stair step,
-        # in (-120, 0].  Its wrap boundary is at 0 (pivot wheel straight
-        # under the hub), which the cluster crosses mid-roll with the two
-        # encoders a hair apart, so the sides are combined with a circular
-        # mean: one side at 0.1 deg and the other at 119.9 deg is 0, not
-        # 60 (that jump put the planner's leg tracker on the wrong branch).
-        af_L = a_L if a_L >= 0.0 else a_L + 2.0 * _PI_3
-        af_R = a_R if a_R >= 0.0 else a_R + 2.0 * _PI_3
-        lam_pivot = -(af_L + 0.5 * wrap120(af_R - af_L))
         lam_dot_raw = theta_dot - 0.5 * (self._phid_L + self._phid_R)
         self._lam_raw = lam_raw
 
@@ -748,50 +712,40 @@ class MPCBalanceController(BalanceControllerBase):
         self.x_map = self.tmap.locate(x_hub)
 
         # --- Planned steps ---
-        dv = None
-        if self.executor is not None:
-            last = self._last_out
-            steady = last is None or not (last.transitioning or last.flipping
-                                          or last.settling)
-            dv = self.executor.update(
-                sim_time, T, position, forward_velocity, theta, theta_dot,
-                lam_raw, lam_dot_raw, self.x_map, self.tmap,
-                self.planner.mode == DriveMode.TWO_WD and steady, steady,
-                self._velocity_command)
-            # No emergency flip with the wheel within a few centimetres of a
-            # tread edge: rotating the cluster there throws it off the step.
-            near_edge = any(b is not None and abs(position - b) < 0.06
-                            for b in self._guard)
-            self.planner.inhibit_flip = dv.inhibit_flip or near_edge
-            self.planner.hold_relatch = dv.active
-            if dv.request_2wd:
-                self.planner.request_mode(DriveMode.TWO_WD, sim_time)
+        last = self._last_out
+        steady = last is None or not (last.transitioning or last.flipping
+                                      or last.settling)
+        dv = self.executor.update(
+            sim_time, T, position, forward_velocity, theta, theta_dot,
+            lam_raw, lam_dot_raw, self.x_map, self.tmap,
+            self.planner.mode == DriveMode.TWO_WD and steady, steady,
+            self._velocity_command)
+        # No emergency flip with the wheel within a few centimetres of a
+        # tread edge: rotating the cluster there throws it off the step.
+        near_edge = any(b is not None and abs(position - b) < 0.06
+                        for b in self._guard)
+        self.planner.inhibit_flip = dv.inhibit_flip or near_edge
+        self.planner.hold_relatch = dv.active
+        if dv.request_2wd:
+            self.planner.request_mode(DriveMode.TWO_WD, sim_time)
         self._directive = dv
-        plan_active = dv is not None and dv.active
+        plan_active = dv.active
 
         # --- Event layer ---
         peak_theta = 0.0
         if self.z_traj is not None:
             k = int(np.argmax(np.abs(self.z_traj[:, 2])))
             peak_theta = float(self.z_traj[k, 2])
-        t_dist, t_height, _ = self._terrain
         out = self.planner.update(sim_time, theta, theta_dot,
                                   self._phi_L, self._phi_R,
-                                  predicted_peak_theta=peak_theta,
-                                  lam=lam_raw, lam_dot=lam_dot_raw,
-                                  lam_pivot=lam_pivot,
-                                  v_cmd=self._velocity_command,
-                                  v_meas=forward_velocity,
-                                  terrain_dist=t_dist, terrain_height=t_height)
+                                  predicted_peak_theta=peak_theta)
         self._last_out = out
         mode = dv.mode if plan_active else self._select_mode(a_L, a_R, out)
 
         # --- Prediction model: time-varying on the terrain-aware model in
-        #     normal operation; the frozen flat-ground model while one of
-        #     the hand-written step manoeuvres or a flip is in charge
-        #     (they are tuned against it) ---
-        manoeuvre = (out.step_phase != StepPhase.NONE or out.step2_phase != 0
-                     or out.flipping or out.settling)
+        #     normal operation; the frozen flat-ground model while a flip
+        #     is in charge (it is tuned against it) ---
+        manoeuvre = out.flipping or out.settling
         steady = not (manoeuvre or out.transitioning)
         self._update_slope(theta,
                            steady and self.planner.mode == DriveMode.FOUR_WD,
@@ -807,11 +761,9 @@ class MPCBalanceController(BalanceControllerBase):
         if mode == ContactMode.SINGLE_CONTACT:
             lam, lam_dot = lam_raw, lam_dot_raw
             if plan_active:
-                lam = dv.lam_branch + wrap120(lam_raw - dv.lam_branch)
-            elif out.lam_ref is not None:
                 # Unwrap the 120-deg periodic leg angle onto the branch of
-                # the reference so a full roll over the pivot is continuous.
-                lam = out.lam_ref + wrap120(lam_raw - out.lam_ref)
+                # the plan so a roll over the wheel is continuous.
+                lam = dv.lam_branch + wrap120(lam_raw - dv.lam_branch)
         else:
             lam, lam_dot = (0.0 if lam_lock is None else lam_lock), 0.0
         z0 = np.array([position, forward_velocity, theta, theta_dot, lam, lam_dot])
@@ -837,12 +789,12 @@ class MPCBalanceController(BalanceControllerBase):
             v_cmd = 0.0
             self.target_position = float(dv.z_ref[0, 0])
             self._holding = True
-        elif dv is not None and dv.hold_at is not None:
+        elif dv.hold_at is not None:
             # Stopping at the stance point in front of a step.
             v_cmd = 0.0
             self.target_position = dv.hold_at
             self._holding = True
-        elif out.freeze_position or out.hold_for_drop:
+        elif out.freeze_position:
             # Hold the position where the hold began (latched once).
             v_cmd = 0.0
             if not self._holding:
@@ -856,9 +808,7 @@ class MPCBalanceController(BalanceControllerBase):
             self._holding = False
             v_cmd = self._velocity_command
             if v_cmd > 0.0:
-                v_cmd = min(v_cmd, out.v_cap)
-                if dv is not None:
-                    v_cmd = min(v_cmd, dv.v_cap)
+                v_cmd = min(v_cmd, dv.v_cap)
             if self.accel_limit > 0.0 and abs(v_cmd) > abs(self._v_slew) \
                     and v_cmd * self._v_slew >= 0.0:
                 # Setting off, the base first rolls the other way, by a
@@ -877,30 +827,13 @@ class MPCBalanceController(BalanceControllerBase):
             elif self._was_driving:
                 self.target_position = position
                 self._was_driving = False
-        if out.step_phase == StepPhase.ROLL:
-            # The pivot wheel is blocked by the riser and spins freely, so
-            # the wheel odometry is meaningless: pin the position states.
-            z0[0] = self.target_position
-            z0[1] = 0.0
-        elif out.pin_odometry:
-            # 2WD step: the position reference cannot be trusted (wheel
-            # slip), but real base drift must still be braked - pin the
-            # position and feed the velocity through, clipped against
-            # slip spikes.
-            z0[0] = self.target_position
-            z0[1] = float(np.clip(forward_velocity, -1.0, 1.0))
 
         self._v_slew = v_cmd
         theta_ref = PITCH_SIGN * ref.pitch
         theta_rate_ref = PITCH_SIGN * ref.pitch_rate
-        if out.theta_ref is not None:
-            theta_ref, theta_rate_ref = out.theta_ref, 0.0
-        lam_rate_ref = 0.0
         u_trim = None
         if plan_active:
             lam_ref = float(dv.z_ref[0, 4])
-        elif out.lam_ref is not None:
-            lam_ref, lam_rate_ref = out.lam_ref, out.lam_rate
         elif ltv:
             # Stationary point of the terrain-aware model: on a slope the
             # leg leans into it and the input carries the weight.
@@ -925,7 +858,7 @@ class MPCBalanceController(BalanceControllerBase):
                 # spacing; odometry is smooth.  The bounds are in odometry
                 # coordinates, so they are nearly constant and can be
                 # averaged (a jump is a slip correction: taken at once).
-                floor = dv.s_floor if dv is not None else None
+                floor = dv.s_floor
                 raw = self._edge_bounds(
                     position, lam_raw,
                     dv.taken_x if floor is not None else None)
@@ -960,19 +893,16 @@ class MPCBalanceController(BalanceControllerBase):
             self._lin_mode = None
             self._guard = (None, None)
             self._guard_prev = (None, None)
-            clip = self.step_lin_clip if out.force_single_contact else None
-            self._update_model(mode, lam, theta, clip=clip)
+            self._update_model(mode, lam, theta)
             Ad, Bd, cd = self._Ad, self._Bd, self._cd
-        self.qp.theta_max = (self.step_pitch_limit if out.relax_limits
-                             else self.theta_soft_limit)
-        if plan_active:
-            self.qp.theta_max = dv.pitch_limit
+        self.qp.theta_max = dv.pitch_limit if plan_active \
+            else self.theta_soft_limit
 
         z_ref = np.zeros((self.N + 1, NX))
         for k in range(self.N + 1):
             z_ref[k] = [self.target_position + v_cmd * k * self.dt, v_cmd,
                         theta_ref, theta_rate_ref,
-                        lam_ref + lam_rate_ref * k * self.dt, lam_rate_ref]
+                        lam_ref, 0.0]
         if plan_active:
             z_ref = dv.z_ref.copy()
         self.z_ref0 = z_ref[0]
@@ -993,37 +923,11 @@ class MPCBalanceController(BalanceControllerBase):
         u_max = np.array([self.u_d_max, self.u_t_max])
         if out.flipping:
             u_min[1] = u_max[1] = 0.0      # hub torque owned by the flip PD
-        if out.limit_drive:
-            # Forward only, with a bias that keeps the pivot wheel pressed
-            # against the riser; never back away from it to help the pitch.
-            u_min[0], u_max[0] = 0.0, self.step_drive_limit
-            u_ref[0] = self.step_press_torque
-            if out.pin_drive:
-                # Leaning to climb: the drive only damps backward drift of
-                # the base, so the pivot wheel stays at the riser without
-                # ever being driven into it (a constant press shoves the
-                # base into the riser at the end of the lean and the jolt
-                # throws the body past its lean; a free wheel lets the
-                # base roll back 10 cm and the roll starts short).
-                pin = min(self.step_lean_press,
-                          max(0.0, -self.step_lean_damping * forward_velocity))
-                u_min[0] = u_max[0] = pin
-        if out.press_drive:
-            # 2WD step catch: bias the drive reference forward (bounds
-            # stay free) so the solution leans toward walking the base
-            # onto the tread instead of letting the leg pull's reaction
-            # roll the landed wheel back off its edge.
-            u_ref[0] = self.step2_press
-        if out.force_single_contact:
-            # Rolling over the pivot: moderate hub torque so a lagging leg
-            # reference cannot yank the body.
-            u_min[1], u_max[1] = -self.step_hub_limit, self.step_hub_limit
         if rows is not None:
             # The model's own normal forces replace the tipping rule.
             tip_max = np.inf
             kappa = 0.0
-        elif mode == ContactMode.FOUR_WD and not out.flipping and (
-                not out.relax_limits or out.keep_tipping):
+        elif mode == ContactMode.FOUR_WD and not out.flipping:
             tip_max = self.tip_safety * self.params.tipping_torque
             kappa = self.kappa_tip
         else:

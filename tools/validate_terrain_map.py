@@ -64,10 +64,10 @@ def true_features(truth, origin):
 
 
 def run_case(scenario, mode, speed, duration, seed=1, height=None, slope=None,
-             probe_range=0.8, verbose=False, strategy='planned'):
+             probe_range=0.8, verbose=False):
     np.random.seed(seed)
     cfg = H.build_config(dict(controller='mpc', noise=1, flip=1,
-                              sets=[f'mpc.stair_strategy={strategy}']))
+                              sets=[]))
     cfg.terrain.probe_range = probe_range
     spawn_d, _, _ = H.setup_terrain(cfg, scenario, height, slope)
     truth = terrain_profile(cfg)
@@ -189,12 +189,6 @@ def main():
         ("stairs up, planned steps, 4WD start", 'stairs', '4wd', 0.4, 32.0,
          dict(seed=3)),
         ("stairs down, planned steps", 'stairs_down', '2wd', 0.4, 32.0, {}),
-        # The legacy manoeuvres spin the wheels against the riser: metres
-        # of odometry drift, which the map has to see through.
-        ("stairs, legacy manoeuvres (wheels spin)", 'stairs', '4wd', 0.4,
-         12.0, dict(seed=3, strategy='legacy')),
-        ("stairs up and down, legacy manoeuvres", 'stairs_updown', '4wd', 0.2,
-         16.0, dict(strategy='legacy')),
         ("10 deg ramp, 4WD", 'ramp4', '4wd', 0.4, 12.0, dict(slope=10.0)),
         ("10 deg ramp, 2WD", 'ramp2', '2wd', 0.4, 12.0, dict(slope=10.0)),
         ("15 deg ramp, 2WD", 'ramp2', '2wd', 0.4, 12.0, dict(slope=15.0)),

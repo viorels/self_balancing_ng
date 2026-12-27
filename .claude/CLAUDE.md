@@ -12,8 +12,9 @@ When answering questions or generating code, always assume familiarity with this
 
 ## Key conventions
 - The robot is simulated using MuJoCo
-- Main control strategy is mode-scheduled MPC (`controllers/control_mpc.py`, see `docs/MPC_CONTROLLER.md`); LQR (`control_lqr.py`) and PID remain selectable via `config.sim.controller`
+- Main control strategy is mode-scheduled MPC (`controllers/control_mpc.py`, see `docs/MPC_CONTROLLER.md`); LQR (`control_lqr.py`) remains selectable via `config.sim.controller`
 - Headless verification: `tools/run_headless.py` (scenarios, `--sweep` for success rates), `tools/validate_mpc_plant.py` (models vs MuJoCo), `tools/validate_terrain_map.py` (terrain map), `tools/plan_step.py` (step plan and replay)
-- Steps are planned on the terrain-aware model (`controllers/hybrid_plant.py`, `controllers/step_planner.py`, `controllers/terrain_map.py`, body mass from `controllers/mass_estimator.py`); risers and drops of 3 to 10 cm are stepped; `mpc.stair_strategy = 'legacy'` selects the older hand-written manoeuvres
+- Steps are planned on the terrain-aware model (`controllers/hybrid_plant.py`, `controllers/step_planner.py`, `controllers/terrain_map.py`, body mass from `controllers/mass_estimator.py`); risers and drops of 3 to 10 cm are stepped
+- An experimental sampling planner (`controllers/sampling_planner.py`, run by `tools/sample_step.py`, `--view` to watch) takes steps and stairs by predictive sampling on the full MuJoCo scene; it is not wired into the controller
 - The main simulation entry point is `tribot_sim.py`; `--terrain flat|stairs|stairs_updown|stairs_down|curb|ramp|rampstairs|course` picks a demo terrain (presets in `terrain.py`)
-- A headless run counts only if the robot did not fall, stands where the scenario ends and did not run away (`RAN`); a step replay only if it stayed on its plan
+- A headless run counts only if the robot did not fall, stands where the scenario ends and did not run away (`RAN`, checked on flat scenarios too); a step replay only if it stayed on its plan

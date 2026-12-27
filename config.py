@@ -29,7 +29,7 @@ class SimConfig:
     gravity: float = -9.81
     timestep: float = 1.0 / 500.0       # 500 Hz physics
     sim_duration: float = 600.0
-    controller: str = 'mpc'             # 'mpc' (default), 'lqr', or 'pid'
+    controller: str = 'mpc'             # 'mpc' (default) or 'lqr'
     mjcf_path: str = 'tribot_description/mjcf/tribot.xml'
     initial_pitch: float = -0.03        # rad (~1.7°)
     initial_height: float = 0.118       # m
@@ -101,19 +101,6 @@ class PlantConfig:
 
 
 @dataclass
-class PIDConfig:
-    """PID controller gains (inner pitch + outer position loops)."""
-    kp: float = 15.0
-    kd: float = 0.8
-    ki: float = 3.0
-    pos_kp: float = 0.15
-    pos_kd: float = 0.03
-    pos_ki: float = 0.01
-    pos_max_pitch: float = 0.15        # rad (~8.6°)
-    pos_rate_hz: int = 50
-
-
-@dataclass
 class LQRConfig:
     """LQR gain tuning and gain-scheduling parameters."""
     q_diag: List[float] = field(
@@ -162,10 +149,6 @@ class MPCConfig:
                                        # contact must keep carrying
     friction_safety: float = 0.8       # fraction of ground friction assumed
     # --- Planned steps (controllers/step_planner.py) ---
-    stair_strategy: str = 'planned'    # 'planned': statically balanced step
-                                       #   plans on the terrain-aware model;
-                                       # 'legacy': the hand-written step
-                                       #   manoeuvres further down
     plan_min_height: float = 0.03      # m — smaller edges are driven over
     plan_max_height: float = 0.105     # m — risers and drops over 10 cm are not
                                        #     stepped (the robot stops in front).
@@ -221,48 +204,32 @@ class MPCConfig:
                                        #     for the stance point
     plan_lag_tolerance: float = 0.12   # rad — the plan's clock waits beyond this
     plan_cooldown: float = 0.3         # s after a step before the next
-    # Sampled steps (stair_strategy = 'sampling', controllers/
-    # sampling_planner.py): predictive sampling on the full MuJoCo scene,
-    # as in DeepMind's MuJoCo MPC, from the stance point to the end of a
-    # step.
-    sample_count: int = 48             # rollouts per replan
-    sample_horizon: float = 0.8        # s
-    sample_knots: int = 5              # spline knots over the horizon
+    # Sampled steps (controllers/sampling_planner.py, run by
+    # tools/sample_step.py; not wired into the controller): predictive
+    # sampling on the full MuJoCo scene, as in DeepMind's MuJoCo MPC, from
+    # the stance point to rest on the level past a step or a staircase.
+    sample_count: int = 32             # rollouts per replan
+    sample_horizon: float = 0.5        # s.  At 0.3 s the robot often balanced
+                                       #    against the riser and never started
+                                       #    (a staircase: 0 of 10); 0.5 s lets a
+                                       #    plan reach the next wheel landing
+    sample_knots: int = 3              # spline knots over the horizon
     sample_noise: List[float] = field(  # Nm, std of the knot noise [u_d, u_t]
         default_factory=lambda: [0.15, 0.6])
-    sample_replan: float = 0.02        # s of simulated time between replans
+    sample_replan: float = 0.01        # s of simulated time between replans
     sample_model_dt: float = 0.0       # s, planner model timestep (0 = the
-                                       #    simulator's)
+                                       #    simulator's; no coarser step passed
+                                       #    sample_step.py --check-model)
     sample_threads: int = 0            # rollout threads (0 = all but one
                                        #    core; 1 inside a sweep)
-    sample_cost: str = 'track'         # 'track' (follow the static plan on the
-                                       #    full scene), 'waypoint' / 'touch'
-                                       #    (its key poses, no timetable),
-                                       #    'goal' (the end pose only) or
-                                       #    'reach' (goal and balance, no path)
-    sample_w_theta: float = 20.0       # cost weights: body pitch (rad^2)
-    sample_w_c: float = 20.0           # cluster rotation (rad^2)
-    sample_w_pos: float = 600.0        # hub position (m^2): 3 cm off costs
-                                       #    as much as 10 deg of pitch
-    sample_w_rate: float = 1.0         # motion left at the end of the horizon
-    sample_w_u: List[float] = field(   # inputs [u_d, u_t] (Nm^2)
-        default_factory=lambda: [0.02, 0.002])
-    sample_w_du: float = 0.02          # input change between steps (same units,
-                                       #    per second)
-    sample_tilt_limit: float = 1.0     # rad, a rollout past this has fallen
-    sample_lag_tolerance: float = 0.10  # rad the robot may lag the tracked plan
-                                       #    before its clock waits
-    sample_timeout: float = 10.0       # s, a step not finished by then failed
-    # 'reach' cost: a goal and a balance term, no path (ReachCost).
+    sample_timeout: float = 10.0       # s for each edge on the way to the goal
+    # The cost: a goal and a balance term, no path (ReachCost).
     sample_goal_past: float = 0.25     # m, goal for the hub beyond the edge
                                        #    (both wheel pairs clear of it)
-    sample_tread_long: float = 0.45    # m, a level at least this long has
-                                       #    room to rest on two wheel pairs;
-                                       #    a shorter tread is stood on in 2WD
-    sample_tread_goals: bool = True    # a goal on every short tread (else only
-                                       #    on the long level past the stairs)
-    sample_tread_pause: float = 0.5    # s at rest on a tread before the goal
-                                       #    moves on (0: as soon as it is there)
+    sample_tread_long: float = 0.45    # m, the goal is on the first level at
+                                       #    least this long (room to rest on two
+                                       #    wheel pairs); shorter treads are
+                                       #    passed without stopping
     sample_goal_4wd: bool = True       # goal height: resting on two wheel
                                        #    pairs instead of standing on one
     sample_goal_com: bool = True       # cost the centre of mass, not the hub,
@@ -271,13 +238,18 @@ class MPCConfig:
                                        #    ahead of the centre of mass
     sample_smooth: float = 0.03        # m, where the smooth absolute value
                                        #    turns from quadratic to linear
-    sample_w_goal: float = 100.0       # hub forward position (per m)
+    sample_w_goal: float = 100.0       # forward position (per m)
     sample_w_height: float = 100.0     # hub height (per m)
     sample_w_balance: float = 100.0    # capture point outside the support (per m)
     sample_w_upright: float = 20.0     # body pitch (rad^2)
     sample_w_vel: float = 5.0          # centre-of-mass speed ((m/s)^2)
     sample_w_spin: float = 0.2         # cluster rotation rate ((rad/s)^2): the
                                        #    cluster is not to be a reaction wheel
+    sample_w_u: List[float] = field(   # inputs [u_d, u_t] (Nm^2)
+        default_factory=lambda: [0.02, 0.002])
+    sample_w_du: float = 0.02          # input change between steps (same units,
+                                       #    per second)
+    sample_tilt_limit: float = 1.0     # rad, a rollout past this has fallen
     # Body mass estimate (controllers/mass_estimator.py): the scale on the
     # configured body mass and inertia is read from the hub torque and the
     # terrain-aware model, its equilibria and the step plans follow it.
@@ -334,61 +306,11 @@ class MPCConfig:
     flip_min_fall_rate_deg_s: float = 15.0
     flip_kp: float = 25.0              # Nm/rad
     flip_kd: float = 0.8               # Nm·s/rad
-    # --- Stair step manoeuvre (4WD): lean over the blocked front wheel, then
-    #     roll the cluster so the upper wheel lands on the tread ---
-    step_enabled: bool = True
-    step_min_height: float = 0.03      # m — smaller bumps are just driven over
-    step_max_height: float = 0.09      # m — taller risers are climbed in 2WD
-    step_trigger_gap: float = 0.04     # m — front wheel edge to riser distance
-    step_approach_speed: float = 0.2   # m/s — velocity cap when a riser is near
-    step_approach_distance: float = 0.45  # m — from the hub, where the cap applies
-    step_lean_margin: float = -0.05    # kg·m — CoG first-moment margin vs the pivot (negative: just behind)
-    step_roll_margin: float = 0.02     # kg·m — CoG margin ahead of the pivot while rolling
-    step_roll_lead: float = 0.5        # rad — leg reference lead past the top of the roll
-    step_theta_rate: float = 1.2       # rad/s — max rate of the pitch reference while rolling
-    step_theta_floor: float = 0.05     # rad — pitch reference floor while rolling
-    step_lean_time: float = 0.7        # s
-    step_lean_extra: float = 0.5       # s — extra wait for the body to reach the lean
-    step_rest_time: float = 0.25       # s — cluster and body at rest before a step starts
-    drop_hold: bool = True             # stop at a drop-off instead of driving over it
-    step_down_enabled: bool = True     # roll down a drop with the same manoeuvre
-    step_max_drop: float = 0.12        # m — largest drop the step-down attempts
-    step_roll_time: float = 0.7        # s for a full 120° roll (scaled by the actual sweep)
-    step_roll_timeout: float = 1.5     # s — give up on a roll after this
-    step_impact_rate: float = 1.5      # rad/s — leg-rate drop in one tick that marks the landing
-    step_land_margin: float = 0.09     # rad (~5°) past the geometric landing angle
-    step_settle_time: float = 0.4      # s
+    # --- Approach to a planned step (controllers/step_planner.py) ---
     step_pitch_limit: float = 0.8      # rad — soft pitch limit while stepping
-    step_drive_limit: float = 0.6      # Nm — drive torque cap while stepping
-    step_press_torque: float = 0.0     # Nm — drive bias while rolling (0: pivot wheel rolls freely)
-    step_lean_press: float = 0.3       # Nm — max drive while leaning to climb, applied only
-                                       #      against backward drift of the base (the lean's
-                                       #      reaction pushes the pivot wheel off the riser)
-    step_lean_damping: float = 2.0     # Nm per m/s of backward base velocity
-    step_hub_limit: float = 5.0        # Nm — total hub torque cap while rolling
-    step_lin_clip: float = 1.35        # rad — linearisation clip while rolling
     step_brake_decel: float = 0.25     # m/s² — approach speed taper toward any step
                                        #        (probe range 0.42 m bounds the runway)
-    # --- 2WD step manoeuvre: partial flip onto the tread.  In 2WD the two
-    #     flying wheels sit 1.5*R above ground, so risers up to ~0.18 m are
-    #     reachable; rotate the hubs by 120° - asin(h / (sqrt(3) R)) and the
-    #     front flying wheel lands on the tread in a clean 2WD stance ---
-    step2_enabled: bool = True
-    step2_min_height: float = 0.07     # m — smaller risers: 4WD roll or hold
-    step2_max_height: float = 0.15     # m — ceiling is 1.5*R = 0.18; keep margin
-    step2_trigger_gap: float = 0.03    # m — riser distance from the wheel edge (r)
-    step2_lean: float = 0.25           # rad — forward lean banked before the sweep
-                                       #       (its reaction pitches the body back)
-    step2_lean_time: float = 0.35      # s
-    step2_rotate_time: float = 0.8     # s — much slower than the 0.25 s emergency
-                                       #     flip: less reaction torque on the body
-    step2_pull_time: float = 0.8       # s — leg pull over the landed wheel
-    step2_timeout: float = 1.2         # s — give up on a rotation after this
-    step2_settle_time: float = 0.5     # s
-    step2_press: float = 0.4           # Nm — forward drive-reference bias during
-                                       #      the catch (see press_drive)
-    step2_auto_transition: bool = True  # 4WD with a climbable riser ahead: go 2WD
-    step2_auto_distance: float = 0.7   # m — riser distance that triggers the shift
+    step2_auto_distance: float = 0.7   # m — riser distance at which 4WD shifts to 2WD
 
 
 @dataclass
@@ -476,7 +398,6 @@ class Config:
     imu: IMUConfig = field(default_factory=IMUConfig)
     control: ControlConfig = field(default_factory=ControlConfig)
     plant: PlantConfig = field(default_factory=PlantConfig)
-    pid: PIDConfig = field(default_factory=PIDConfig)
     lqr: LQRConfig = field(default_factory=LQRConfig)
     mpc: MPCConfig = field(default_factory=MPCConfig)
     triplet: TripletConfig = field(default_factory=TripletConfig)

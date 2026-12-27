@@ -111,13 +111,7 @@ def _print_config_summary(model, robot, config):
     ctrl_type = config.sim.controller.upper()
     print(f"\nRobot total mass: {total_mass:.3f} kg")
     print(f"Controller: {ctrl_type}")
-    if ctrl_type == 'PID':
-        print(f"  Inner PID (pitch->torque): Kp={config.pid.kp}, "
-              f"Ki={config.pid.ki}, Kd={config.pid.kd}")
-        print(f"  Outer PID (pos->pitch):   Kp={config.pid.pos_kp}, "
-              f"Ki={config.pid.pos_ki}, Kd={config.pid.pos_kd}, "
-              f"max_pitch={math.degrees(config.pid.pos_max_pitch):.1f}")
-    elif ctrl_type == 'MPC':
+    if ctrl_type == 'MPC':
         print(f"  MPC: N={config.mpc.horizon} x {config.mpc.dt_pred * 1e3:.0f} ms, "
               f"solved at {config.control.control_rate_hz} Hz (OSQP)")
         print(f"  MPC Q_diag={config.mpc.q_diag}")
