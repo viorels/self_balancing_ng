@@ -221,6 +221,63 @@ class MPCConfig:
                                        #     for the stance point
     plan_lag_tolerance: float = 0.12   # rad — the plan's clock waits beyond this
     plan_cooldown: float = 0.3         # s after a step before the next
+    # Sampled steps (stair_strategy = 'sampling', controllers/
+    # sampling_planner.py): predictive sampling on the full MuJoCo scene,
+    # as in DeepMind's MuJoCo MPC, from the stance point to the end of a
+    # step.
+    sample_count: int = 48             # rollouts per replan
+    sample_horizon: float = 0.8        # s
+    sample_knots: int = 5              # spline knots over the horizon
+    sample_noise: List[float] = field(  # Nm, std of the knot noise [u_d, u_t]
+        default_factory=lambda: [0.15, 0.6])
+    sample_replan: float = 0.02        # s of simulated time between replans
+    sample_model_dt: float = 0.0       # s, planner model timestep (0 = the
+                                       #    simulator's)
+    sample_threads: int = 0            # rollout threads (0 = all but one
+                                       #    core; 1 inside a sweep)
+    sample_cost: str = 'track'         # 'track' (follow the static plan on the
+                                       #    full scene), 'waypoint' / 'touch'
+                                       #    (its key poses, no timetable),
+                                       #    'goal' (the end pose only) or
+                                       #    'reach' (goal and balance, no path)
+    sample_w_theta: float = 20.0       # cost weights: body pitch (rad^2)
+    sample_w_c: float = 20.0           # cluster rotation (rad^2)
+    sample_w_pos: float = 600.0        # hub position (m^2): 3 cm off costs
+                                       #    as much as 10 deg of pitch
+    sample_w_rate: float = 1.0         # motion left at the end of the horizon
+    sample_w_u: List[float] = field(   # inputs [u_d, u_t] (Nm^2)
+        default_factory=lambda: [0.02, 0.002])
+    sample_w_du: float = 0.02          # input change between steps (same units,
+                                       #    per second)
+    sample_tilt_limit: float = 1.0     # rad, a rollout past this has fallen
+    sample_lag_tolerance: float = 0.10  # rad the robot may lag the tracked plan
+                                       #    before its clock waits
+    sample_timeout: float = 10.0       # s, a step not finished by then failed
+    # 'reach' cost: a goal and a balance term, no path (ReachCost).
+    sample_goal_past: float = 0.25     # m, goal for the hub beyond the edge
+                                       #    (both wheel pairs clear of it)
+    sample_tread_long: float = 0.45    # m, a level at least this long has
+                                       #    room to rest on two wheel pairs;
+                                       #    a shorter tread is stood on in 2WD
+    sample_tread_goals: bool = True    # a goal on every short tread (else only
+                                       #    on the long level past the stairs)
+    sample_tread_pause: float = 0.5    # s at rest on a tread before the goal
+                                       #    moves on (0: as soon as it is there)
+    sample_goal_4wd: bool = True       # goal height: resting on two wheel
+                                       #    pairs instead of standing on one
+    sample_goal_com: bool = True       # cost the centre of mass, not the hub,
+                                       #    against the goal position
+    sample_fall_time: float = 0.2      # s, the capture point looks this far
+                                       #    ahead of the centre of mass
+    sample_smooth: float = 0.03        # m, where the smooth absolute value
+                                       #    turns from quadratic to linear
+    sample_w_goal: float = 100.0       # hub forward position (per m)
+    sample_w_height: float = 100.0     # hub height (per m)
+    sample_w_balance: float = 100.0    # capture point outside the support (per m)
+    sample_w_upright: float = 20.0     # body pitch (rad^2)
+    sample_w_vel: float = 5.0          # centre-of-mass speed ((m/s)^2)
+    sample_w_spin: float = 0.2         # cluster rotation rate ((rad/s)^2): the
+                                       #    cluster is not to be a reaction wheel
     # Body mass estimate (controllers/mass_estimator.py): the scale on the
     # configured body mass and inertia is read from the hub torque and the
     # terrain-aware model, its equilibria and the step plans follow it.

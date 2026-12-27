@@ -31,7 +31,6 @@ import argparse
 import math
 import os
 import time
-import xml.etree.ElementTree as ET
 
 import mujoco
 import mujoco.viewer
@@ -43,7 +42,7 @@ from robot_state import DriveMode
 from input.gamepad import Gamepad
 from input.input_manager import InputManager
 from plotjuggler_udp import PlotJugglerStreamer
-from terrain import (PRESETS, apply_preset, get_terrain_xml,
+from terrain import (PRESETS, apply_preset, build_scene_xml,
                      post_load_terrain, profile_height, terrain_profile)
 from mcp.sim_bridge import SimBridge
 
@@ -55,43 +54,8 @@ CONFIG = load_config()
 # SCENE BUILDER
 # ============================================================================
 
-def _build_scene_xml(mjcf_path, config):
-    """Read base MJCF, inject terrain fragments, return complete XML string."""
-    tree = ET.parse(mjcf_path)
-    root = tree.getroot()
-
-    # Resolve meshdir to absolute path (needed when loading via from_xml_string)
-    compiler = root.find('compiler')
-    if compiler is not None:
-        meshdir = compiler.get('meshdir', '')
-        if meshdir and not os.path.isabs(meshdir):
-            abs_meshdir = os.path.normpath(
-                os.path.join(os.path.dirname(mjcf_path), meshdir))
-            compiler.set('meshdir', abs_meshdir + '/')
-
-    terrain = get_terrain_xml(config)
-    worldbody = root.find('worldbody')
-
-    # Inject terrain asset (heightfield declaration)
-    if terrain.get('asset'):
-        asset = root.find('asset')
-        if asset is None:
-            asset = ET.SubElement(root, 'asset')
-        for line in terrain['asset'].strip().split('\n'):
-            line = line.strip()
-            if line:
-                asset.append(ET.fromstring(line))
-
-    # Inject terrain worldbody geoms at start of worldbody
-    wb_xml = terrain.get('worldbody', '')
-    insert_idx = 0
-    for line in wb_xml.strip().split('\n'):
-        line = line.strip()
-        if line:
-            worldbody.insert(insert_idx, ET.fromstring(line))
-            insert_idx += 1
-
-    return ET.tostring(root, encoding='unicode')
+# Kept under its old name for the tools that import it from here.
+_build_scene_xml = build_scene_xml
 
 
 # ============================================================================

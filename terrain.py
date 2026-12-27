@@ -34,6 +34,8 @@ Usage:
 """
 
 import math
+import os
+import xml.etree.ElementTree as ET
 
 import numpy as np
 
@@ -90,6 +92,45 @@ def terrain_profile(config, forward=True):
         return [(-10.0, 0.0), (10.0, 0.0)]
     b = _build_profile(config, forward)
     return b.vertices()
+
+
+def build_scene_xml(mjcf_path, config):
+    """Read base MJCF, inject terrain fragments, return complete XML string."""
+    tree = ET.parse(mjcf_path)
+    root = tree.getroot()
+
+    # Resolve meshdir to absolute path (needed when loading via from_xml_string)
+    compiler = root.find('compiler')
+    if compiler is not None:
+        meshdir = compiler.get('meshdir', '')
+        if meshdir and not os.path.isabs(meshdir):
+            abs_meshdir = os.path.normpath(
+                os.path.join(os.path.dirname(mjcf_path), meshdir))
+            compiler.set('meshdir', abs_meshdir + '/')
+
+    terrain = get_terrain_xml(config)
+    worldbody = root.find('worldbody')
+
+    # Inject terrain asset (heightfield declaration)
+    if terrain.get('asset'):
+        asset = root.find('asset')
+        if asset is None:
+            asset = ET.SubElement(root, 'asset')
+        for line in terrain['asset'].strip().split('\n'):
+            line = line.strip()
+            if line:
+                asset.append(ET.fromstring(line))
+
+    # Inject terrain worldbody geoms at start of worldbody
+    wb_xml = terrain.get('worldbody', '')
+    insert_idx = 0
+    for line in wb_xml.strip().split('\n'):
+        line = line.strip()
+        if line:
+            worldbody.insert(insert_idx, ET.fromstring(line))
+            insert_idx += 1
+
+    return ET.tostring(root, encoding='unicode')
 
 
 PRESETS = ('flat', 'stairs', 'stairs_updown', 'stairs_down', 'curb',
