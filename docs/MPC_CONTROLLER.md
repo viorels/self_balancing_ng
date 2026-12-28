@@ -31,6 +31,7 @@ terrain probe ─► TerrainMap (ground profile, risers and drops, hub located o
 | `controllers/mass_estimator.py` | Body mass scale from the hub torque; the model, its equilibria and the step plans follow it |
 | `controllers/triplet_planner.py` | Event layer: per-side hub references, 4WD/2WD transitions, emergency flip |
 | `controllers/sampling_planner.py` | Experimental: predictive sampling on the full MuJoCo scene (see "Sampling planner") |
+| `controllers/control_sampling.py` | Experimental: that sampler as the whole controller, `config.sim.controller = 'sampling'` (see "Sampling controller") |
 | `controllers/mpc_plant.py` | The original flat-ground model with two modes; kept as the regression reference and used while a flip runs |
 | `tools/run_headless.py` | Scripted scenarios without the viewer (flat, stairs, curbs, ramps, the mixed course); `--sweep` for success rates; `--friction`, `--mass-scale` to perturb the simulated plant only |
 | `tools/validate_mpc_plant.py` | Both models against MuJoCo, per contact mode, and with the body mass scaled |
@@ -429,9 +430,9 @@ What they showed, for the record:
 ## Sampling planner (`sampling_planner.py`, experimental)
 
 A second way to take a step, after DeepMind's MuJoCo MPC, run by
-`tools/sample_step.py`. It is not wired into the controller: the stock
-controller drives to the stance in front of the first riser, and from
-there the sampler drives the actuators directly.
+`tools/sample_step.py`: the stock controller drives to the stance in
+front of the first riser, and from there the sampler drives the actuators
+directly. (The same sampler as the whole controller is the next section.)
 
 - **Method: predictive sampling.** The plan is a spline of the two inputs
   `[u_d, u_t]` (3 knots over 0.5 s). Every 10 ms of simulated time, 32
@@ -478,6 +479,67 @@ Limits:
 - Tried and removed: costs that follow the static step plan or its key
   poses with a 0.8 s horizon (no completed step), and a cost rewarding a
   wheel on the next level (the robot holds a wheel up and stalls).
+
+## Sampling controller (`control_sampling.py`, experimental)
+
+The same sampler as the whole controller, `config.sim.controller =
+'sampling'` (`--controller sampling`): balancing, driving, ramps, steps
+and stairs with one planner and one cost, no step plan, no contact mode
+and no manoeuvre. State of the work and what is next:
+`docs/plans/SAMPLING_CONTROLLER_PLAN.md`.
+
+- **What is commanded moves the goal of the cost** (`DriveCost`): the
+  velocity command moves a goal point for the centre of mass (never more
+  than 0.4 m from the robot, and not past a riser or drop taller than
+  15 cm); the drive mode sets the standing height asked for. The other
+  terms are those of `ReachCost`.
+- **Feedback inside the rollouts** (`Servo`). The plan is a drive torque
+  and a hub angle, `[u_ff, phi_ref]`; every rollout, and the robot
+  between plans, runs `u_d = u_ff + k_b * off` (`off`: how far the
+  capture point lies outside the support) and a position servo on the
+  hub. Without it the sampler could not stand on one wheel pair. With it
+  the horizon is 0.8 s: at 0.5 s no riser was climbed (0 of 20 on every
+  scenario with one), because the servo that holds 2WD also stops the
+  cluster tumbling over an edge and the plan must see the far side.
+- **Stance.** 4WD is asked of the planner only where the level under the
+  robot and under the goal is at least 0.45 m long; on shorter treads the
+  stance is 2WD whatever the drive mode. While 4WD is asked, the support
+  of the balance term reaches to the wheel that would land next, so the
+  feedback does not hold the robot up on one pair.
+- **Candidates.** Noise at widths 0.3, 1, 1 and 2, some on one setpoint
+  only (with full noise on both in every candidate the robot wandered
+  4.5° RMS at rest). While the robot is not in the stance asked for, fixed
+  candidates are added: for the rise from 4WD to 2WD, the hub turned back
+  0.2 rad and then on by 60°. The last step of a rollout counts once more,
+  so that a move that ends well beats staying put.
+
+Results (5 seeds, 0.4 m/s, both start modes; "open loop" is the same
+controller without the feedback and the points above):
+
+| | Sampling controller | Open loop |
+|---|---|---|
+| Terrain: `curb`, `stairs_updown`, `stairs_down`, `rampstairs`, `stairs`, `course`, `random`, `ramp4`, `ramp2` | 78 of 80, two falls | 70 of 80, no falls |
+| `stairs` (hold the 20 cm top tread) | 10 of 10, standing in 2WD | 0 of 10, parked astride the last riser |
+| Flat: the eight scenarios | 39 of 40, no falls | 20 of 40, no falls: it does not hold 2WD |
+| `transition` (4WD, 2WD, 4WD) | 5 of 5 | 0 of 5: it never leaves 4WD |
+| Curb of 5, 12 and 15 cm (3 seeds) | 6 of 6 each | |
+| Body 10% lighter / heavier, friction 0.5: `curb`, `stairs_updown`, `stairs` (3 seeds) | 16 / 18 / 17 of 18 | |
+| `stairs_updown` at 0.2 / 1.0 m/s (3 seeds) | 6 / 2 of 6 | |
+
+Limits:
+
+- **It plans from the simulator's true state on the exact terrain**, with
+  the nominal model, like the step tool.
+- **Not real time:** 76 ms per plan every 10 ms on 7 laptop threads,
+  about 8 times slower than real time. Replanning every 20 ms lost stairs
+  runs and fell.
+- **On one wheel pair it stands tilted and restless:** about 9° RMS body
+  pitch in the 2WD flat scenarios, against 0.3° to 2° for the MPC; in 4WD
+  1° to 3°. Peak pitch on steps is 25° to 45°.
+- **It falls now and then** (2 of 80 terrain runs; 4 of 6 on stairs at
+  1.0 m/s), which the open-loop version, never balancing on one pair, did
+  not.
+- Planar: the yaw command works through `SideSync` only.
 
 ## Sign conventions for outputs
 

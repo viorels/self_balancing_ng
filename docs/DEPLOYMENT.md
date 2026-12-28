@@ -57,6 +57,8 @@ Headless checks (no viewer needed):
 .venv/bin/python tools/sample_step.py --height 0.10 --view            # sampling planner on a curb, in the viewer
 .venv/bin/python tools/sample_step.py --height 0.10 --steps 4 --view  # ... on a 4-step staircase
 .venv/bin/python tools/sample_step.py --height 0.10 --seeds 0-9       # ... success over ten sampler seeds
+.venv/bin/python tools/run_headless.py course --controller sampling --seed 0   # the sampler as the whole controller (slow: about 8x real time)
+.venv/bin/python tools/run_headless.py flat --controller sampling --sweep --seeds 0-4 --speeds 0.4   # ... its flat scenarios over five seeds
 ```
 
 ## Running

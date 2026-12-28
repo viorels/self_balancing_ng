@@ -138,6 +138,12 @@ class BalanceControllerBase(ABC):
         """Raw terrain probe samples (see RobotState).  Default: no-op."""
         pass
 
+    def attach_sim(self, model, data) -> None:
+        """Hand the controller the simulator's model and data.  Default:
+        no-op.  Only a controller that is allowed the true state (the
+        sampling planner, for now) keeps them."""
+        pass
+
     def set_drive_mode(self, mode) -> None:
         """Notify the controller of a requested drive mode.  Default: no-op.
 

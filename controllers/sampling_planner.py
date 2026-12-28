@@ -13,7 +13,11 @@ prediction.  The planner is MuJoCo MPC's default one, predictive sampling:
   3. the plan's value at the current time is applied, and the next replan
      follows a few milliseconds of simulated time later.
 
-Nothing inside a rollout is closed-loop; feedback comes from replanning.
+Run by tools/sample_step.py, nothing inside a rollout is closed-loop and
+feedback comes from replanning.  The 'sampling' controller
+(control_sampling.py) plans the setpoints of a feedback law instead, which
+runs inside every rollout and on the robot between plans (Servo), with
+DriveCost.
 
 The cost, ReachCost, is written the way MuJoCo MPC writes its tasks: a
 goal beyond the edge and a balance term (the capture point over the
@@ -127,6 +131,11 @@ class PlannerModel:
             [(a0, max(z0, z1), -1.0 if z1 > z0 else 1.0) for (a0, z0), (a1, z1)
              in zip(self.profile[:-1], self.profile[1:]) if a1 - a0 < 1e-9]
         ).reshape(-1, 3)
+        # (position, height change) of every riser (+) and drop (-).
+        self.edges = np.array(
+            [(a0, z1 - z0) for (a0, z0), (a1, z1)
+             in zip(self.profile[:-1], self.profile[1:]) if a1 - a0 < 1e-9]
+        ).reshape(-1, 2)
 
     def controls(self, u):
         """Actuator controls (..., nu) for inputs u (..., 2)."""
@@ -135,8 +144,9 @@ class PlannerModel:
     def features(self, states):
         """
         Planar quantities from full physics states (..., nstate):
-        d (hub forward position), z (hub height), theta, c, and the rates
-        d_dot, theta_dot, c_dot.
+        d (hub forward position), z (hub height), theta, c, phi (the hub
+        joint angle, c + theta) and the rates d_dot, theta_dot, c_dot,
+        phi_dot.
         """
         s = np.asarray(states)
         w, x, y, zq = (s[..., self.i_quat + k] for k in range(4))
@@ -149,7 +159,8 @@ class PlannerModel:
         phi_dot = 0.5 * (s[..., self.i_phid[0]] + s[..., self.i_phid[1]])
         return dict(d=-s[..., self.i_x], z=s[..., self.i_z], theta=theta,
                     c=phi - theta, d_dot=-s[..., self.i_vx],
-                    theta_dot=theta_dot, c_dot=phi_dot - theta_dot)
+                    theta_dot=theta_dot, c_dot=phi_dot - theta_dot,
+                    phi=phi, phi_dot=phi_dot)
 
     def ground(self, d):
         """Ground height under forward positions d (terrain.profile_height,
@@ -167,7 +178,26 @@ class PlannerModel:
         tail = np.where(d >= p[-1][0], z_run, p[0][1])
         return np.where(np.isnan(out), tail, out)
 
-    def balance(self, f, fall_time: float):
+    def stepped(self, d):
+        """The part of the ground height at d that comes from risers and
+        drops: the sum of the edges behind d.  ground - stepped is the
+        sloped part, which has no jumps."""
+        d = np.asarray(d, float)
+        out = np.zeros(d.shape)
+        for a0, dz in self.edges:
+            out = out + np.where(d >= a0, dz, 0.0)
+        return out
+
+    def room(self, d: float) -> float:
+        """Length of the level at forward position d: the distance
+        between the edges (risers and drops) on either side of it."""
+        e = self.edges[:, 0]
+        behind, ahead = e[e <= d], e[e > d]
+        if not behind.size or not ahead.size:
+            return math.inf
+        return float(ahead.min() - behind.max())
+
+    def balance(self, f, fall_time: float, rest4: bool = False):
         """
         What the balance term needs, from features f:
 
@@ -179,6 +209,11 @@ class PlannerModel:
                        wheel; the nearest wheel when none touches);
         off            how far the capture point, com + fall_time * com_dot,
                        lies outside the support (signed, 0 inside).
+
+        With `rest4` (resting on two wheel pairs is asked for) the
+        support also counts the wheel that would land next, the lowest
+        one off the ground: a robot on one pair is then not held there,
+        and tipping onto the second pair costs nothing.
         """
         th, c = f['theta'], f['c']
         # Body frame to world: a rotation by -theta about the axle; cluster
@@ -204,6 +239,9 @@ class PlannerModel:
         none = ~touch.any(axis=-1, keepdims=True)
         nearest = gap <= gap.min(axis=-1, keepdims=True) + 1e-12
         touch = np.where(none, nearest, touch)
+        if rest4:
+            up = np.where(touch, np.inf, gap)
+            touch = touch | (up <= up.min(axis=-1, keepdims=True))
         lo = np.where(touch, px, np.inf).min(axis=-1)
         hi = np.where(touch, px, -np.inf).max(axis=-1)
         cap = com + fall_time * com_dot
@@ -246,15 +284,25 @@ class SideSync:
         self._int = 0.0
         self.apart = 0.0               # largest left/right hub difference seen
 
-    def controls(self, state, T: float):
+    def reset(self):
+        self._int = 0.0
+        self.apart = 0.0
+
+    def corrections(self, state, T: float, yaw_rate_setpoint: float = 0.0):
+        """(yaw, leg): the drive torque to take from the left side and give
+        to the right, and the hub torque to add left and take right."""
         pm = self.pm
-        yaw_rate = -float(state[self.i_wz])
-        self._int = float(np.clip(self._int + yaw_rate * T, -self.lim, self.lim))
-        yaw = self.kp_yaw * yaw_rate + self.ki_yaw * self._int
+        err = -float(state[self.i_wz]) - yaw_rate_setpoint
+        self._int = float(np.clip(self._int + err * T, -self.lim, self.lim))
+        yaw = self.kp_yaw * err + self.ki_yaw * self._int
         diff = 0.5 * (state[pm.i_phi[0]] - state[pm.i_phi[1]])
         rate = 0.5 * (state[pm.i_phid[0]] - state[pm.i_phid[1]])
         self.apart = max(self.apart, abs(2.0 * float(diff)))
         leg = -self.kp_leg * diff - self.kd_leg * rate
+        return float(yaw), float(leg)
+
+    def controls(self, state, T: float):
+        yaw, leg = self.corrections(state, T)
         return yaw * self.yaw_vec + leg * self.leg_vec
 
 
@@ -262,7 +310,64 @@ class SideSync:
 # Cost: a goal and a balance term
 # ============================================================================
 
-class ReachCost:
+class SampledCost:
+    """What the costs share: the weights, the smooth absolute value, the
+    terms that do not depend on the goal, and the score of a rollout (the
+    mean of its running cost, its last step once more, input smoothness,
+    and a penalty for a fall).
+    A subclass gives `terms(states, u)`."""
+
+    def __init__(self, pm: PlannerModel, config):
+        m = config.mpc
+        self.pm = pm
+        self.stand = config.robot.wheel_radius + config.robot.triplet_radius
+        # Resting on two wheel pairs the hub is half a cluster radius lower.
+        self.drop_4wd = 0.5 * config.robot.triplet_radius
+        self.fall_time = m.sample_fall_time
+        self.p = m.sample_smooth
+        self.w_goal = m.sample_w_goal
+        self.w_height = m.sample_w_height
+        self.w_balance = m.sample_w_balance
+        self.w_upright = m.sample_w_upright
+        self.p_upright = m.sample_upright_smooth
+        self.w_vel = m.sample_w_vel
+        self.w_spin = m.sample_w_spin
+        self.goal_com = m.sample_goal_com
+        self.w_u = np.array(m.sample_w_u)
+        self.w_du = m.sample_w_du
+        self.w_terminal = 0.0          # DriveCost sets it
+        self.tilt_limit = m.sample_tilt_limit
+
+    def _abs(self, x, p=None):
+        p = self.p if p is None else p
+        return np.sqrt(x * x + p * p) - p
+
+    def _posture(self, f, b, u):
+        """The terms every task has: balance, body tilt, cluster spin and
+        torque."""
+        # Body tilt: quadratic, or (`sample_upright_smooth`) a smooth
+        # absolute value, steep near upright and no steeper in a climb.
+        tilt = self._abs(f['theta'], self.p_upright) if self.p_upright > 0.0 \
+            else f['theta'] ** 2
+        return dict(balance=self.w_balance * self._abs(b['off']),
+                    upright=self.w_upright * tilt,
+                    spin=self.w_spin * f['c_dot'] ** 2,
+                    effort=(u ** 2) @ self.w_u)
+
+    def __call__(self, states, u):
+        t, f = self.terms(states, u)
+        run = sum(t.values())
+        du = np.diff(u, axis=1)
+        smooth = self.w_du * ((du ** 2) @ self.w_u).mean(axis=1) / self.pm.dt
+        fallen = (np.abs(f['theta']) > self.tilt_limit).any(axis=1)
+        # Where a rollout ends counts once more, `w_terminal` times: the
+        # horizon is short, and a plan that ends badly placed is worse
+        # than its mean says.
+        return (run.mean(axis=1) + self.w_terminal * run[:, -1] + smooth
+                + 1e3 * fallen)
+
+
+class ReachCost(SampledCost):
     """
     Cost of a step, or of a staircase, with no path in it (as MuJoCo MPC
     writes its tasks): a goal and a balance term, and the sampler finds the
@@ -287,12 +392,9 @@ class ReachCost:
     name = 'REACH'
 
     def __init__(self, pm: PlannerModel, config, state0):
+        super().__init__(pm, config)
         m = config.mpc
-        self.pm = pm
         d0 = float(pm.features(state0)['d'])
-        stand = config.robot.wheel_radius + config.robot.triplet_radius
-        # Resting on two wheel pairs the hub is half a cluster radius lower.
-        self.drop_4wd = 0.5 * config.robot.triplet_radius
         # The edges ahead: every riser or drop not yet behind the hub.
         edges = [(a0, z1) for (a0, z0), (a1, z1)
                  in zip(pm.profile[:-1], pm.profile[1:])
@@ -307,28 +409,13 @@ class ReachCost:
         self.steps = k + 1             # edges to cross on the way
         self.d_edge, self.level = a0, z1
         self.d_goal = a0 + m.sample_goal_past
-        self.z_2wd = z1 + stand
+        self.z_2wd = z1 + self.stand
         self.z_goal = self.z_2wd - (self.drop_4wd if m.sample_goal_4wd else 0.0)
-        self.fall_time = m.sample_fall_time
-        self.p = m.sample_smooth
-        self.w_goal = m.sample_w_goal
-        self.w_height = m.sample_w_height
-        self.w_balance = m.sample_w_balance
-        self.w_upright = m.sample_w_upright
-        self.w_vel = m.sample_w_vel
-        self.w_spin = m.sample_w_spin
-        self.goal_com = m.sample_goal_com
-        self.w_u = np.array(m.sample_w_u)
-        self.w_du = m.sample_w_du
-        self.tilt_limit = m.sample_tilt_limit
         self._rest = 0.0
 
     @property
     def done(self) -> bool:
         return self._rest >= 0.2
-
-    def _abs(self, x):
-        return np.sqrt(x * x + self.p * self.p) - self.p
 
     def stance(self, f):
         """'2WD' or '4WD' when the hub is at a standing height above the
@@ -354,19 +441,126 @@ class ReachCost:
         ahead = b['com'] if self.goal_com else f['d']
         return dict(goal=self.w_goal * self._abs(ahead - self.d_goal),
                     height=self.w_height * self._abs(f['z'] - self.z_goal),
-                    balance=self.w_balance * self._abs(b['off']),
-                    upright=self.w_upright * f['theta'] ** 2,
                     vel=self.w_vel * b['com_dot'] ** 2,
-                    spin=self.w_spin * f['c_dot'] ** 2,
-                    effort=(u ** 2) @ self.w_u), f
+                    **self._posture(f, b, u)), f
 
-    def __call__(self, states, u):
-        t, f = self.terms(states, u)
-        run = sum(t.values())
-        du = np.diff(u, axis=1)
-        smooth = self.w_du * ((du ** 2) @ self.w_u).mean(axis=1) / self.pm.dt
-        fallen = (np.abs(f['theta']) > self.tilt_limit).any(axis=1)
-        return run.mean(axis=1) + smooth + 1e3 * fallen
+
+class DriveCost(SampledCost):
+    """
+    Cost of driving, on any terrain the planner model holds: the same
+    terms as ReachCost, with a goal that whoever commands the robot keeps
+    moving (`set`), instead of one fixed beyond an edge.
+
+      goal      the centre of mass at a target point, which moves at
+                `v_ref` over the horizon;
+      height    the hub at the standing height of the stance asked for
+                (on one wheel pair or resting on two) above the level the
+                target is on.  Risers and drops count from the target's
+                position, slopes from the robot's own: with the target
+                beyond a riser the hub is pulled up to the next level
+                before the robot is there, and a ramp pulls nothing;
+      vel       the centre of mass at the target's speed;
+      and balance, body tilt, cluster spin and torque as in ReachCost.
+
+    The landscape at any instant is a bowl around the target; what would
+    be a wall in it (a riser too tall, the end of a top tread) is kept out
+    by not letting the target go there (`limits`).
+    """
+
+    name = 'DRIVE'
+
+    def __init__(self, pm: PlannerModel, config):
+        super().__init__(pm, config)
+        self.w_terminal = float(config.mpc.sample_w_terminal)
+        self.rest4 = bool(config.mpc.sample_rest4)
+        self.target = 0.0
+        self.v_ref = 0.0
+        self.four_wd = True
+        self.limits = (-math.inf, math.inf)
+
+    def set(self, target: float, v_ref: float, four_wd: bool,
+            limits=(-math.inf, math.inf)):
+        self.target, self.v_ref = float(target), float(v_ref)
+        self.four_wd = bool(four_wd)
+        self.limits = limits
+
+    def terms(self, states, u):
+        pm = self.pm
+        f = pm.features(states)
+        b = pm.balance(f, self.fall_time, self.four_wd and self.rest4)
+        tau = (np.arange(states.shape[-2]) + 1.0) * pm.dt
+        goal = np.clip(self.target + self.v_ref * tau, *self.limits)
+        ahead = b['com'] if self.goal_com else f['d']
+        z_ref = (pm.ground(f['d']) - pm.stepped(f['d']) + pm.stepped(goal)
+                 + self.stand - (self.drop_4wd if self.four_wd else 0.0))
+        return dict(goal=self.w_goal * self._abs(ahead - goal),
+                    height=self.w_height * self._abs(f['z'] - z_ref),
+                    vel=self.w_vel * (b['com_dot'] - self.v_ref) ** 2,
+                    **self._posture(f, b, u)), f
+
+
+# ============================================================================
+# Feedback inside a plan
+# ============================================================================
+
+class Servo:
+    """
+    The feedback that runs inside every rollout and, the same, on the
+    robot between two plans.  With it the sampler plans
+
+      a = [u_ff, phi_ref]   a drive torque and a hub angle,
+
+    and the torques are
+
+      u_d = u_ff + k_b * off      off: how far the capture point lies
+                                  outside the support (PlannerModel.balance)
+      u_t = kp * (phi_ref - phi) - kd * phi_dot
+
+    The balance term is zero whenever the capture point is over the span
+    between the wheels on the ground (resting on two wheel pairs, astride
+    a step), and on one wheel pair, where the support is a point, it is
+    the usual balancing law (k_b * l on the lean, k_b * T * l on its
+    rate, k_b * T_v on the speed of the base).  The one thing it is told
+    is `rest4`: while resting on two pairs is asked for, the support
+    reaches to the wheel that would land next, so the law does not hold
+    the robot up on one pair.
+    Its capture point extrapolates the base's own speed by a shorter time
+    (`sample_fb_lead_v`) than the body's rotation: with the full fall time
+    on both, the wheels chase their own speed and the robot falls within
+    half a second.  The hub term is a position servo, as MuJoCo MPC's
+    robots have on their joints: the cluster holds its angle between
+    plans instead of following torque noise.
+
+    The torques are held for `period`; a rollout is cut into pieces of
+    that length (PredictiveSampler), so a plan predicts what the robot
+    will do with the same feedback.
+    """
+
+    def __init__(self, pm: PlannerModel, config, u_max):
+        m = config.mpc
+        self.pm = pm
+        self.k_b = float(m.sample_fb_balance)
+        self.kp = float(m.sample_fb_hub_kp)
+        self.kd = float(m.sample_fb_hub_kd)
+        self.fall_time = float(m.sample_fall_time)
+        self.lead_v = float(m.sample_fb_lead_v)
+        self.steps = max(1, int(round(m.sample_fb_period / pm.dt)))
+        self.period = self.steps * pm.dt
+        self.u_max = np.asarray(u_max, float)
+        self.rest4 = False             # the support of PlannerModel.balance
+
+    def torques(self, states, a):
+        """Inputs [u_d, u_t] (..., 2) for states (..., nstate) and
+        setpoints a (..., 2)."""
+        f = self.pm.features(states)
+        b = self.pm.balance(f, self.fall_time, self.rest4)
+        cap = (b['com'] + self.fall_time * (b['com_dot'] - f['d_dot'])
+               + self.lead_v * f['d_dot'])
+        off = cap - np.clip(cap, b['lo'], b['hi'])
+        u = np.stack([a[..., 0] + self.k_b * off,
+                      self.kp * (a[..., 1] - f['phi']) - self.kd * f['phi_dot']],
+                     axis=-1)
+        return np.clip(u, -self.u_max, self.u_max)
 
 
 # ============================================================================
@@ -374,13 +568,20 @@ class ReachCost:
 # ============================================================================
 
 class PredictiveSampler:
-    """Spline plan improved by sampled rollouts of the planner model."""
+    """Spline plan improved by sampled rollouts of the planner model.
 
-    def __init__(self, pm: PlannerModel, config, seed: int | None = None):
+    Without `feedback` the plan is the two torques [u_d, u_t] and a
+    rollout is open-loop.  With it the plan is the setpoints of Servo and
+    every rollout runs that feedback (`self.servo`)."""
+
+    def __init__(self, pm: PlannerModel, config, seed: int | None = None,
+                 feedback: bool = False):
         m = config.mpc
         self.pm = pm
         self.N = int(m.sample_count)
-        self.horizon = float(m.sample_horizon)
+        # Closed-loop rollouts stay meaningful longer than open-loop ones.
+        self.horizon = float(m.sample_fb_horizon if feedback
+                             else m.sample_horizon)
         self.K = int(m.sample_knots)
         self.n = int(round(self.horizon / pm.dt))
         self.tau = np.linspace(0.0, self.horizon, self.K)      # knot times
@@ -389,6 +590,29 @@ class PredictiveSampler:
         u_d = 2.0 * config.motor.max_torque * (1.0 - m.yaw_reserve)
         u_t = 2.0 * m.triplet_torque_max * (1.0 - m.leg_reserve)
         self.u_max = np.array([u_d, u_t])
+        self.servo = Servo(pm, config, self.u_max) if feedback else None
+        self.primitives = bool(m.sample_primitives) and feedback
+        self.offer = True              # the fixed candidates (the controller
+                                       # withdraws them between stance changes)
+        self.hub_swing = float(m.sample_prim_hub)
+        self.windup = float(m.sample_prim_windup)
+        # With the feedback the candidates are drawn at several widths and
+        # some on one setpoint only: at full width on both, no candidate
+        # can make a small correction without also disturbing the rest.
+        ladder = list(m.sample_fb_ladder) if feedback else []
+        self.ladder = self.mask = None
+        if ladder:
+            i = np.arange(self.N)
+            self.ladder = np.array(ladder, float)[i % len(ladder)]
+            which = (i // len(ladder)) % 3       # both, drive only, hub only
+            self.mask = np.stack([which != 2, which != 1], axis=1).astype(float)
+        self.scale = 1.0               # on the noise (see the controller)
+        if feedback:
+            # The plan is [u_ff, phi_ref]: the hub angle has no bound.
+            self.sigma = np.array(m.sample_fb_noise, float)
+            self.a_max = np.array([u_d, np.inf])
+        else:
+            self.a_max = self.u_max
         threads = m.sample_threads or (
             1 if os.environ.get('OMP_NUM_THREADS') == '1'
             else max(1, (os.cpu_count() or 2) - 1))
@@ -416,24 +640,86 @@ class PredictiveSampler:
         return P[..., k, :] * (1.0 - a) + P[..., k + 1, :] * a
 
     def action(self, t: float):
+        """The plan at time t: torques, or with feedback the setpoints."""
         return self._spline(self.P, t - self.t0)[0]
+
+    def rollouts(self, state, cand):
+        """Roll the candidate plans cand (N, K, NU) out from `state`;
+        returns the states (N, n, nstate) and the torques applied
+        (N, n, NU)."""
+        pm = self.pm
+        a = self._spline(cand, self.t_steps)             # (N, n, NU)
+        x0 = np.tile(state, (len(cand), 1))
+        if self.servo is None:
+            states, _ = self.pool.rollout(pm.model, self.datas, x0,
+                                          pm.controls(a))
+            return states, a
+        # Closed loop: the feedback acts at the start of every piece, on
+        # the state the rollout has reached, and its torques are held.
+        states = np.empty((len(cand), self.n, pm.nstate))
+        u = np.empty((len(cand), self.n, NU))
+        for j in range(0, self.n, self.servo.steps):
+            k = min(self.servo.steps, self.n - j)
+            uj = self.servo.torques(x0, a[:, j])
+            piece, _ = self.pool.rollout(
+                pm.model, self.datas, x0,
+                np.repeat(pm.controls(uj)[:, None, :], k, axis=1))
+            states[:, j:j + k] = piece
+            u[:, j:j + k] = uj[:, None, :]
+            x0 = piece[:, -1]
+        return states, u
+
+    def _fixed(self, state):
+        """Plans tried at a replan whatever the noise draws (K, NU each;
+        with the feedback only).  Gaussian noise around the last plan
+        seldom proposes the large coordinated move that takes the robot
+        out of a stance it is comfortable in; these do:
+
+          let go     no drive torque, the hub held where it is: plain
+                     balancing;
+          swing      the move that changes stance on level ground: the
+                     hub turned back by `sample_prim_windup` at the first
+                     knot, on by `sample_prim_hub` at the second, and
+                     held, each way, the drive torque of the plan kept.
+                     Resting on two wheel pairs the first part leans the
+                     body over one pair, and the swing then turns the
+                     cluster up under it;
+          push       the plan with more drive torque, each way.
+        """
+        phi = float(self.pm.features(state)['phi'])
+        out = [np.tile([0.0, phi], (self.K, 1))]
+        for sgn in (-1.0, 1.0):
+            turn = np.full(self.K, sgn * self.hub_swing)
+            turn[0], turn[1] = 0.0, -sgn * self.windup
+            out.append(np.stack([self.P[:, 0], phi + turn], axis=1))
+        for sgn in (-1.0, 1.0):
+            out.append(self.P + [sgn * 0.3 * self.u_max[0], 0.0])
+        return np.array(out)
 
     def plan(self, t: float, state, cost, iterations: int = 1) -> float:
         """Replan from `state` at time t; returns the best rollout's cost."""
         tic = time.perf_counter()
+        state = np.asarray(state, float)
+        if self.servo is not None and self.plans == 0:
+            # Start holding the hub where it is.
+            self.P[:, 1] = float(self.pm.features(state)['phi'])
         # Shift the plan so that its first knot is now.
         self.P = self._spline(self.P, self.tau + (t - self.t0))
         self.t0 = t
-        state = np.asarray(state, float)
         for _ in range(iterations):
-            noise = self.rng.standard_normal((self.N, self.K, NU)) * self.sigma
+            noise = self.rng.standard_normal((self.N, self.K, NU)) \
+                * (self.sigma * self.scale)
+            if self.ladder is not None:
+                noise *= self.ladder[:, None, None] * self.mask[:, None, :]
+            else:
+                noise[1::4] *= 2.0                       # some wide ones
             noise[0] = 0.0                               # the plan itself
-            noise[1::4] *= 2.0                           # some wide ones
-            cand = np.clip(self.P + noise, -self.u_max, self.u_max)
-            u = self._spline(cand, self.t_steps)         # (N, n, NU)
-            states, _ = self.pool.rollout(
-                self.pm.model, self.datas, np.tile(state, (self.N, 1)),
-                self.pm.controls(u))
+            cand = self.P + noise
+            if self.primitives and self.offer:
+                fixed = self._fixed(state)
+                cand[1:1 + len(fixed)] = fixed
+            cand = np.clip(cand, -self.a_max, self.a_max)
+            states, u = self.rollouts(state, cand)
             costs = cost(states, u)
             best = int(np.argmin(costs))
             self.P = cand[best]

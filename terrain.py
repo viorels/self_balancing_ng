@@ -11,6 +11,8 @@ Supported values:
     'ramp_stairs' — ramp up to a plateau, then box stairs up from it
     'course'      — ramp up and down, a curb with a drop behind it, then
                     stairs up and down, in one line
+    'random'      — a seeded mix of risers, drops, ramps and short
+                    staircases with level ground between them
 
 `apply_preset(config, name)` configures one of the named demo terrains
 (PRESETS); the viewer (`tribot_sim.py --terrain`) and the headless runner
@@ -71,12 +73,12 @@ def get_terrain_xml(config):
         return _flat_xml(config)
     elif kind == 'heightfield':
         return _heightfield_xml(config)
-    elif kind in ('box_stairs', 'ramp', 'ramp_stairs', 'course'):
+    elif kind in ('box_stairs', 'ramp', 'ramp_stairs', 'course', 'random'):
         return _profile_xml(config)
     else:
         raise ValueError(f"Unknown terrain type: '{kind}'. Choose from: "
                          "flat, heightfield, box_stairs, ramp, ramp_stairs, "
-                         "course")
+                         "course, random")
 
 
 def terrain_profile(config, forward=True):
@@ -134,7 +136,7 @@ def build_scene_xml(mjcf_path, config):
 
 
 PRESETS = ('flat', 'stairs', 'stairs_updown', 'stairs_down', 'curb',
-           'ramp', 'rampstairs', 'course')
+           'ramp', 'rampstairs', 'course', 'random')
 
 
 def apply_preset(config, name, height=None, slope=None):
@@ -182,6 +184,12 @@ def apply_preset(config, name, height=None, slope=None):
     elif name == 'course':
         t.terrain_type = 'course'
         t.stair_top_length = max(t.stair_top_length, 0.6)
+    elif name == 'random':
+        t.terrain_type = 'random'
+        if height is not None:
+            t.random_max_height = height
+        if slope is not None:
+            t.random_max_slope_deg = slope
     else:
         raise ValueError(f"Unknown terrain preset: '{name}'. Choose from: "
                          + ", ".join(PRESETS))
@@ -439,9 +447,63 @@ def _build_profile(config, forward=True):
             b.step(-height)
             if i < n - 1:
                 b.flat(t.stair_step_depth)
+    elif kind == 'random':
+        _add_random(b, config)
     else:
         raise ValueError(kind)
     return b
+
+
+def _add_random(b, config):
+    """Append `random_features` features drawn with `random_seed`: a riser,
+    a drop, a ramp up or down, or a short staircase up or down, each
+    followed by level ground; then drops back to the floor.  Risers and
+    drops are 3 cm to `random_max_height`, ramps 5 deg to
+    `random_max_slope_deg`.  The same seed gives the same terrain."""
+    t = config.terrain
+    rng = np.random.default_rng(t.random_seed)
+    h_max = max(t.random_max_height, 0.03)
+
+    def height():
+        return float(rng.uniform(0.03, h_max))
+
+    def level():
+        b.flat(float(rng.uniform(0.5, 0.8)))
+
+    b.flat(t.stair_start_x)
+    for _ in range(t.random_features):
+        kind = rng.choice(['riser', 'drop', 'ramp_up', 'ramp_down',
+                           'stairs_up', 'stairs_down'])
+        h = height()
+        a = math.radians(float(rng.uniform(5.0, max(t.random_max_slope_deg, 5.0))))
+        length = float(rng.uniform(0.5, 1.0))
+        n = int(rng.integers(2, 4))
+        tread = float(rng.uniform(0.2, 0.3))
+        # Nothing goes below the floor: what would is turned upward.
+        if kind == 'drop' and b.z < h - 1e-9:
+            kind = 'riser'
+        if kind == 'ramp_down' and b.z < length * math.sin(a) - 1e-9:
+            kind = 'ramp_up'
+        if kind == 'stairs_down' and b.z < n * h - 1e-9:
+            kind = 'stairs_up'
+        if kind == 'riser':
+            b.step(h)
+        elif kind == 'drop':
+            b.step(-h)
+        elif kind in ('ramp_up', 'ramp_down'):
+            b.ramp(a if kind == 'ramp_up' else -a, length)
+        else:
+            sign = 1.0 if kind == 'stairs_up' else -1.0
+            for i in range(n):
+                b.step(sign * h)
+                if i < n - 1:
+                    b.flat(tread)
+        level()
+    # Back to the floor in equal drops.
+    n = int(math.ceil(b.z / h_max - 1e-9))
+    for h in [b.z / n] * n:
+        b.step(-h)
+        b.flat(0.5)
 
 
 def _profile_xml(config):

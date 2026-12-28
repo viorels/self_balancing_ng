@@ -29,7 +29,7 @@ class SimConfig:
     gravity: float = -9.81
     timestep: float = 1.0 / 500.0       # 500 Hz physics
     sim_duration: float = 600.0
-    controller: str = 'mpc'             # 'mpc' (default) or 'lqr'
+    controller: str = 'mpc'             # 'mpc' (default), 'lqr' or 'sampling'
     mjcf_path: str = 'tribot_description/mjcf/tribot.xml'
     initial_pitch: float = -0.03        # rad (~1.7°)
     initial_height: float = 0.118       # m
@@ -204,10 +204,10 @@ class MPCConfig:
                                        #     for the stance point
     plan_lag_tolerance: float = 0.12   # rad — the plan's clock waits beyond this
     plan_cooldown: float = 0.3         # s after a step before the next
-    # Sampled steps (controllers/sampling_planner.py, run by
-    # tools/sample_step.py; not wired into the controller): predictive
-    # sampling on the full MuJoCo scene, as in DeepMind's MuJoCo MPC, from
-    # the stance point to rest on the level past a step or a staircase.
+    # Predictive sampling on the full MuJoCo scene, as in DeepMind's MuJoCo
+    # MPC (controllers/sampling_planner.py).  tools/sample_step.py runs it
+    # from the stance point to rest on the level past a step or a
+    # staircase; the 'sampling' controller runs it all the time.
     sample_count: int = 32             # rollouts per replan
     sample_horizon: float = 0.5        # s.  At 0.3 s the robot often balanced
                                        #    against the riser and never started
@@ -217,6 +217,8 @@ class MPCConfig:
     sample_noise: List[float] = field(  # Nm, std of the knot noise [u_d, u_t]
         default_factory=lambda: [0.15, 0.6])
     sample_replan: float = 0.01        # s of simulated time between replans
+                                       #    (at 0.02 the sampling controller
+                                       #    falls now and then on stairs)
     sample_model_dt: float = 0.0       # s, planner model timestep (0 = the
                                        #    simulator's; no coarser step passed
                                        #    sample_step.py --check-model)
@@ -241,7 +243,12 @@ class MPCConfig:
     sample_w_goal: float = 100.0       # forward position (per m)
     sample_w_height: float = 100.0     # hub height (per m)
     sample_w_balance: float = 100.0    # capture point outside the support (per m)
-    sample_w_upright: float = 20.0     # body pitch (rad^2)
+    sample_w_upright: float = 20.0     # body pitch (rad^2).  At 100 the
+                                       #    sampling controller no longer
+                                       #    rises from 4WD to 2WD (0 of 6)
+    sample_upright_smooth: float = 0.0 # rad: if set, body pitch is costed
+                                       #    with a smooth absolute value that
+                                       #    turns linear here (weight per rad)
     sample_w_vel: float = 5.0          # centre-of-mass speed ((m/s)^2)
     sample_w_spin: float = 0.2         # cluster rotation rate ((rad/s)^2): the
                                        #    cluster is not to be a reaction wheel
@@ -250,6 +257,69 @@ class MPCConfig:
     sample_w_du: float = 0.02          # input change between steps (same units,
                                        #    per second)
     sample_tilt_limit: float = 1.0     # rad, a rollout past this has fallen
+    # The sampler as the controller (config.sim.controller = 'sampling',
+    # controllers/control_sampling.py): the same planner with DriveCost,
+    # whose goal follows the velocity command.
+    sample_lead: float = 0.4           # m, the goal is never further than this
+                                       #    from the robot (a robot held up at
+                                       #    a riser does not wind the goal up)
+    sample_cruise: float = 0.4         # m/s towards a position set directly
+    sample_edge_max: float = 0.15      # m, the goal does not go past a riser
+                                       #    or a drop taller than this
+    sample_edge_stop: float = 0.15     # m, and stops this far in front of it
+    sample_edge_stop_2wd: float = 0.10 # m, the same while the stance asked for
+                                       #    is on one wheel pair
+    sample_rest4: bool = True          # while 4WD is asked for, the support
+                                       #    of the balance term (cost and
+                                       #    feedback) reaches to the wheel that
+                                       #    would land next: without it the
+                                       #    feedback holds the robot up on one
+                                       #    pair and it never comes down
+    sample_first_iters: int = 20       # sampling rounds of the first plan,
+                                       #    which starts from nothing
+    # Beyond Gaussian noise around the last plan.
+    sample_w_terminal: float = 1.0     # the last step of a rollout counts
+                                       #    this many times its mean again (a
+                                       #    change of stance costs more than
+                                       #    staying until it is done)
+    sample_primitives: bool = True     # fixed plans tried while the robot is
+                                       #    not in the stance asked for
+                                       #    (PredictiveSampler._fixed; with the
+                                       #    feedback only)
+    sample_prim_hub: float = 1.05      # rad, how far their hub swing turns
+                                       #    the hub
+    sample_prim_windup: float = 0.2    # rad the hub is first turned back
+    sample_noise_adapt: bool = False   # scale the noise: down at rest at
+                                       #    the goal, up while held up
+    sample_noise_rest: float = 0.3     #    scale at rest
+    sample_noise_stall: float = 3.0    #    largest scale while held up
+    sample_stall_time: float = 1.0     # s without 2 cm of progress towards a
+                                       #    goal further than 5 cm: held up
+    # Feedback inside the rollouts (sampling_planner.Servo), 'sampling'
+    # controller only: the plan is then [drive torque, hub angle].
+    sample_feedback: bool = True
+    sample_fb_horizon: float = 0.8     # s, the horizon with the feedback (at
+                                       #    0.5 s no riser is climbed; at 0.65 s
+                                       #    there are falls on stairs)
+    sample_fb_balance: float = 50.0    # Nm of drive torque per m the capture
+                                       #    point lies outside the support
+    sample_fb_lead_v: float = 0.04     # s, its capture point looks this far
+                                       #    ahead on the base's own speed
+    sample_fb_hub_kp: float = 20.0     # Nm/rad, hub angle servo (both sides)
+    sample_fb_hub_kd: float = 1.0      # Nm s/rad
+    sample_fb_ladder: List[float] = field(  # widths of the candidates, as
+        default_factory=lambda: [0.3, 1.0, 1.0, 2.0])  # multiples of the noise,
+                                       #    repeated; every second and third
+                                       #    group of them moves one setpoint
+                                       #    only (empty: full width, every
+                                       #    fourth doubled, both setpoints).
+                                       #    With every candidate at full width
+                                       #    on both, the body wanders 4.5 deg
+                                       #    rms at rest in 4WD (1.2 with this)
+    sample_fb_period: float = 0.01     # s, the feedback's torques are held
+                                       #    this long
+    sample_fb_noise: List[float] = field(  # std of the knot noise
+        default_factory=lambda: [0.15, 0.15])  # [Nm, rad]
     # Body mass estimate (controllers/mass_estimator.py): the scale on the
     # configured body mass and inertia is read from the hub torque and the
     # terrain-aware model, its equilibria and the step plans follow it.
@@ -347,7 +417,8 @@ class GamepadConfig:
 @dataclass
 class TerrainConfig:
     """Terrain type and stair geometry."""
-    # 'flat', 'heightfield', 'box_stairs', 'ramp', 'ramp_stairs' or 'course'
+    # 'flat', 'heightfield', 'box_stairs', 'ramp', 'ramp_stairs', 'course'
+    # or 'random'
     terrain_type: str = 'box_stairs'
     ground_friction: float = 0.7
     stair_num_steps: int = 2
@@ -368,6 +439,11 @@ class TerrainConfig:
     # Course ('course': ramp, curb with a drop behind it, stairs up and down)
     course_gap: float = 1.0            # m of level ground between features
     course_curb_length: float = 1.0    # m on top of the curb
+    # Random ('random': a seeded mix of risers, drops, ramps and stairs)
+    random_seed: int = 0
+    random_features: int = 4
+    random_max_height: float = 0.10    # m, risers and drops are 3 cm to this
+    random_max_slope_deg: float = 15.0  # deg, ramps are 5 deg to this
     # Forward-looking terrain probe (ToF model, see TribotBalanceBot._probe_terrain)
     probe_rate_hz: int = 50
     probe_range: float = 0.80          # m ahead of the hub, one ray per cm

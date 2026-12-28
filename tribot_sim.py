@@ -9,10 +9,14 @@ USAGE:
     python3 tribot_sim.py [--terrain NAME] [--height M] [--slope DEG]
                           [--mode 4wd|2wd] [--drive V] [--drive-at T]
                           [--drive-for S] [--seed N] [--no-follow]
+                          [--controller mpc|lqr|sampling] [--terrain-seed N]
 
     --terrain     flat, stairs, stairs_updown, stairs_down, curb, ramp,
-                  rampstairs or course (ramp, curb and stairs in one line);
+                  rampstairs, course (ramp, curb and stairs in one line) or
+                  random (a seeded mix of them, --terrain-seed N);
                   default: the terrain configured in config.py
+    --controller  mpc (default), lqr, or sampling: the predictive sampler
+                  as the whole controller (slower than real time)
     --height M    riser height of every step (m)
     --slope DEG   ramp angle (deg)
     --mode        start in 4WD (default) or balancing in 2WD
@@ -122,6 +126,15 @@ def _print_config_summary(model, robot, config):
         print(f"  Plant: m_body={config.plant.body_mass}kg, "
               f"l_cog={config.plant.cog_height}m, "
               f"I_body={config.plant.body_inertia}kg*m^2")
+    elif ctrl_type == 'SAMPLING':
+        m = config.mpc
+        horizon = m.sample_fb_horizon if m.sample_feedback else m.sample_horizon
+        print(f"  Predictive sampling: {m.sample_count} rollouts of "
+              f"{horizon:.1f} s every {m.sample_replan * 1e3:.0f} ms "
+              f"of simulated time, {m.sample_knots} spline knots, "
+              f"feedback in the rollouts {'on' if m.sample_feedback else 'off'}")
+        print("  The simulation waits for every plan: expect several times "
+              "slower than real time.")
     else:
         print(f"  Q_diag={config.lqr.q_diag}, R={config.lqr.r}")
         print(f"  Plant: m_body={config.plant.body_mass}kg, "
@@ -158,6 +171,11 @@ def _parse_args():
                     help='ramp angle (deg)')
     ap.add_argument('--mode', choices=('4wd', '2wd'), default=None,
                     help='start mode (default: as configured, 4WD)')
+    ap.add_argument('--controller', choices=('mpc', 'lqr', 'sampling'),
+                    default=None,
+                    help='balance controller (default: as configured, mpc)')
+    ap.add_argument('--terrain-seed', type=int, default=None,
+                    help="seed of the 'random' terrain")
     ap.add_argument('--no-follow', action='store_true',
                     help='do not move the camera with the robot')
     return ap.parse_args()
@@ -189,6 +207,11 @@ def run_simulation(args=None):
     print("=" * 70)
     print("Tribot Self-Balancing Robot — MuJoCo Simulation")
     print("=" * 70)
+
+    if args.controller is not None:
+        CONFIG.sim.controller = args.controller
+    if args.terrain_seed is not None:
+        CONFIG.terrain.random_seed = args.terrain_seed
 
     # --- Terrain and start pose from the command line ---
     spawn_d = 0.0

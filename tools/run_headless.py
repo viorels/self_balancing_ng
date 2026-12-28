@@ -8,7 +8,7 @@ summary: whether the robot stayed up, peak pitch, position error, torque
 saturation, and MPC solve times.
 
 Usage:
-    .venv/bin/python tools/run_headless.py [scenario ...] [--controller mpc|lqr]
+    .venv/bin/python tools/run_headless.py [scenario ...] [--controller mpc|lqr|sampling]
                                            [--duration S] [--noise 0|1] [--seed N]
 Flat scenarios:    balance4, balance2, drive4, drive2, transition, push4,
                    push2, flip
@@ -22,15 +22,22 @@ Terrain scenarios: stairs         configured box stairs, hold the top
                    rampstairs     ramp up to a plateau, then the stairs
                    course         ramp, curb with a drop behind it, stairs up
                                   and down, in one line
+                   random         a seeded mix of risers, drops, ramps and
+                                  short staircases (--terrain-seed N; in a
+                                  sweep the run's seed; --height: tallest
+                                  riser, --slope: steepest ramp)
                    (--mode 4wd|2wd start mode, --speed, --height, --slope)
 Groups:            all (flat + stairs), flat, terrain
 
 A terrain scenario succeeds when the robot has not fallen, stands where the
-scenario ends (on the top, or back on the floor behind the obstacle) and
-has not run away (RAN: further along than the commanded speed allows).
-A flat scenario succeeds when the robot has not fallen and has not run
-away (RAN: more than 1 m further from its start than it was commanded to
-drive).
+scenario ends (on the top in a stance, not astride its riser; or back on
+the floor behind the obstacle) and has not run away (RAN: further along
+than the commanded speed allows).
+A flat scenario succeeds when the robot has not fallen, has not run away
+(RAN: more than 1 m further from its start than it was commanded to
+drive) and ends in the drive mode it was left in, by the hub's height
+(MISS otherwise; the flip scenario is exempt).  The transition scenario
+must also stand in 2WD just before it is sent back to 4WD.
 Exit code 1 if any run fell, ran away or missed its goal.
 
 Sweep:
@@ -79,10 +86,10 @@ class Quiet:
 FLAT = ['balance4', 'balance2', 'drive4', 'drive2', 'transition',
         'push4', 'push2', 'flip']
 TERRAIN = ['stairs', 'stairs_updown', 'stairs_down', 'curb',
-           'ramp4', 'ramp2', 'rampstairs', 'course']
+           'ramp4', 'ramp2', 'rampstairs', 'course', 'random']
 # Scenarios whose start mode follows --mode.
 MODE_ARG = ('stairs', 'stairs_updown', 'stairs_down', 'curb', 'rampstairs',
-            'course')
+            'course', 'random')
 
 
 ground_at = profile_height
@@ -120,7 +127,7 @@ def setup_terrain(cfg, scenario, height=None, slope=None):
         hold_d = t.ramp_start_x + 0.5 * run_d
         goal = ('floor', t.ramp_start_x + 2.0 * run_d
                 + t.ramp_plateau_length + 0.15)
-    elif scenario == 'course':
+    elif scenario in ('course', 'random'):
         # Past the last vertex of the profile proper (the one before the
         # 10 m extension).
         goal = ('floor', terrain_profile(cfg)[-2][0] + 0.15)
@@ -148,6 +155,11 @@ def default_duration(scenario, speed, cfg, base):
         # Curb up and down, n steps up and n down, and the way between.
         length = terrain_profile(cfg)[-2][0]
         return max(base, 14.0 + 10.0 * (2 + 2 * n) + 2.0 * length / v)
+    if scenario == 'random':
+        prof = terrain_profile(cfg)
+        edges = sum(1 for (a0, _), (a1, _) in zip(prof[:-1], prof[1:])
+                    if a1 - a0 < 1e-9)
+        return max(base, 14.0 + 10.0 * edges + 2.0 * prof[-2][0] / v)
     if scenario in ('ramp4', 'ramp2'):
         t = cfg.terrain
         dist = t.ramp_start_x + 2.0 * t.ramp_length + t.ramp_plateau_length + 0.6
@@ -257,12 +269,31 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
     elif scenario in TERRAIN:
         events += [(1.0, lambda t: set_v(speed))]
 
+    stand = cfg.robot.wheel_radius + cfg.robot.triplet_radius
+
+    def stance_now():
+        """The stance, from the hub's height over the ground: on one wheel
+        pair (2WD), resting on two (4WD), or neither."""
+        above = float(data.qpos[2]) - ground_at(profile, -float(data.qpos[0]))
+        return ('2WD' if abs(above - stand) < 0.02 else
+                '4WD' if abs(above - stand + 0.5 * cfg.robot.triplet_radius) < 0.02
+                else '?')
+
+    # The transition scenario must also stand in 2WD before it is sent
+    # back to 4WD: a robot that never left 4WD ends in the mode asked for
+    # too.
+    mid_stance = None
+    if scenario == 'transition':
+        events.insert(3, (5.9, lambda t: mid.append(stance_now())))
+    mid = []
+
     dt = cfg.sim.timestep
     n_steps = int(duration / dt)
     body = robot.body_id
     fwd_world = np.array([-1.0, 0.0, 0.0])
 
     peak_pitch = 0.0
+    pitch_sq = 0.0
     sat_ticks = 0
     ticks = 0
     fell = False
@@ -278,7 +309,10 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
     n_man = n_flip = 0       # step manoeuvres / emergency flips started
     z_top = max(z for _, z in profile)
     been_over = False        # 'over' goal: stood on the top, d_min along
-    t_past = None            # course: time the far end was passed
+    t_past = None            # since when the robot has been where the run ends
+    early_end = cfg.sim.controller == 'sampling'
+    d_hold = 0.0             # 'top' goal: where it came to stand
+    d_far, t_far = -math.inf, 0.0   # furthest it has been, and since when
     t_step0 = None           # start of the planned step in progress
     step_times = []          # durations of the planned steps completed
     prev_phase = (0, 0)
@@ -307,6 +341,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
             been_over = d_now >= goal[1] and \
                 ground_at(profile, d_now) >= z_top - 0.01
         peak_pitch = max(peak_pitch, abs(s.true_pitch))
+        pitch_sq += s.true_pitch ** 2
         cmd_travel += abs(v_cmd_now) * dt
         min_x = min(min_x, float(data.qpos[0]))
         max_z = max(max_z, float(data.qpos[2]))
@@ -321,13 +356,31 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         if robot.check_fallen() or getattr(ctrl, 'fallen', False):
             fell = True
             break
-        # The course is long: end 2 s after the robot is past it.
-        if scenario == 'course':
+        # The course is long: end 2 s after the robot is past it.  So are
+        # the sampling controller's runs (it is several times slower than
+        # real time): they end once the robot has been for 3 s where the
+        # scenario ends, past everything on the floor or staying on the top,
+        # or once it has made no progress for 15 s.
+        if scenario == 'course' or (early_end and goal is not None):
             d_now = -float(data.qpos[0])
-            if d_now >= goal[1] and ground_at(profile, d_now) <= 0.01:
-                t_past = t if t_past is None else t_past
-                if t - t_past >= 2.0:
-                    break
+            z_now = ground_at(profile, d_now)
+            if goal[0] == 'top':
+                # Staying put, within 5 cm (the sampler never quite rests).
+                if t_past is None:
+                    d_hold = d_now
+                there = z_now >= z_top - 0.01 and abs(d_now - d_hold) < 0.05
+            else:
+                d_end = goal[1] if goal[0] == 'floor' else profile[-2][0] + 0.15
+                there = d_now >= d_end and z_now <= 0.01
+            t_past = (t if t_past is None else t_past) if there else None
+            if t_past is not None and \
+                    t - t_past >= (2.0 if scenario == 'course' else 3.0):
+                break
+            # Held up: no 5 cm of progress in 15 s.  It will not get there.
+            if d_now > d_far + 0.05:
+                d_far, t_far = d_now, t
+            if early_end and t - t_far > 15.0:
+                break
         tel = ctrl.get_telemetry()
         phase = (int(tel.get('flip_phase', 0)), int(tel.get('exec_phase', 0)))
         # A manoeuvre starts when a planned step (ExecPhase.SWEEP) begins;
@@ -372,11 +425,26 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         runaway = d_final - spawn_d > speed * max(0.0, ticks * dt - 1.0) + 0.5
     else:
         runaway = abs(d_final - spawn_d) > cmd_travel + 1.0
+    # Which stance it ends in.
+    stance = stance_now()
+    # Holding the top means standing on it, not parked astride its riser.
+    if goal is not None and goal[0] == 'top':
+        reached = reached and stance != '?'
+    # On the flat the robot must also end in the mode it was left in (not
+    # after the flip scenario, which is there to change wheels).
+    if scenario in FLAT and scenario != 'flip' and not fell:
+        asked = '4WD' if robot.drive_mode == DriveMode.FOUR_WD else '2WD'
+        reached = stance == asked
+        if scenario == 'transition':
+            mid_stance = mid[0] if mid else '?'
+            reached = reached and mid_stance == '2WD'
     result = {
         'scenario': scenario,
         'fell': fell,
         'reached': bool(reached),
         'runaway': bool(runaway),
+        'stance': stance,
+        'mid_stance': mid_stance,
         'success': bool(reached and not fell and not runaway),
         'd_final': d_final,
         'z_ground': z_ground,
@@ -387,6 +455,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         'hold_err': float(hold_err),
         't_end': ticks * dt,
         'peak_pitch_deg': math.degrees(peak_pitch),
+        'pitch_rms_deg': math.degrees(math.sqrt(pitch_sq / max(ticks, 1))),
         'sat_frac': sat_ticks / max(ticks, 1),
         'pos_err_rms': float(np.sqrt(np.mean(np.square(pos_err_after)))) if pos_err_after else 0.0,
         'final_pos_err': float(pos_err_after[-1]) if pos_err_after else 0.0,
@@ -416,6 +485,10 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
 def build_config(spec):
     cfg = load_config()
     cfg.sim.controller = spec['controller']
+    # The random terrain of a run: --terrain-seed, else the run's seed.
+    tseed = spec.get('terrain_seed')
+    cfg.terrain.random_seed = int(tseed if tseed is not None
+                                  else spec.get('seed') or 0)
     cfg.imu.add_sensor_noise = bool(spec['noise'])
     cfg.mpc.flip_enabled = bool(spec['flip'])
     for item in spec['sets']:
@@ -428,7 +501,7 @@ def build_config(spec):
         if isinstance(cur, bool):
             new = val.lower() in ('1', 'true', 'yes')
         elif isinstance(cur, list):
-            new = [float(v) for v in val.split(',')]
+            new = [float(v) for v in val.split(',') if v]
         elif isinstance(cur, str):
             new = val
         else:
@@ -485,14 +558,29 @@ def sweep(names, base, seeds, speeds, modes, jobs):
                                       speed=speed, seed=seed, quiet=True,
                                       verbose=False))
     t0 = time.perf_counter()
+    results = []
     with mp.Pool(processes=jobs) as pool:
-        results = pool.map(run_spec, specs, chunksize=1)
-    groups = {}
+        # One line per run as it ends, on stderr: a long sweep can be
+        # followed, and the table on stdout stays as it was.
+        for r in pool.imap_unordered(run_spec, specs, chunksize=1):
+            results.append(r)
+            tag = 'FELL' if r['fell'] else ('OK' if r['success'] else
+                                           'RAN' if r['runaway'] else 'MISS')
+            print(f"  [{len(results):3d}/{len(specs)}] {tag:4s} "
+                  f"{r['scenario']:13s} {r['mode']:3s} v={r['speed']:.1f} "
+                  f"seed={r['seed']} t={r['t_end']:.1f}s d={r['d_final']:+.2f}m "
+                  f"ends={r['stance']} pitch={r['peak_pitch_deg']:.0f}deg "
+                  f"({time.perf_counter() - t0:.0f} s)",
+                  file=sys.stderr, flush=True)
+    results.sort(key=lambda r: (r['scenario'], r['mode'], r['speed'], r['seed']))
+    groups = {(sp['scenario'], sp['mode'], sp['speed']): [] for sp in specs}
     for r in results:
-        groups.setdefault((r['scenario'], r['mode'], r['speed']), []).append(r)
+        groups[(r['scenario'], r['mode'], r['speed'])].append(r)
     print(f"{'scenario':14s} {'mode':4s} {'v':>4s} {'success':>8s} {'fell':>5s} "
-          f"{'miss':>5s} {'peak_pitch':>10s} {'manoeuvres':>10s} {'flips':>5s} "
-          f"{'qp_fails':>8s} {'pos_rms':>7s} {'hold_err':>8s} {'step_s':>6s}")
+          f"{'miss':>5s} {'peak_pitch':>10s} {'pitch_rms':>9s} "
+          f"{'manoeuvres':>10s} {'flips':>5s} "
+          f"{'qp_fails':>8s} {'pos_rms':>7s} {'hold_err':>8s} {'step_s':>6s} "
+          f"{'time_s':>6s}")
     tot_ok = tot = 0
     for (name, mode, speed), rs in groups.items():
         n = len(rs)
@@ -503,12 +591,14 @@ def sweep(names, base, seeds, speeds, modes, jobs):
         print(f"{name:14s} {mode:4s} {speed:4.1f} {ok:4d}/{n:<3d} {fell:5d} "
               f"{n - ok - fell:5d} "
               f"{np.mean([r['peak_pitch_deg'] for r in rs]):10.1f} "
+              f"{np.mean([r['pitch_rms_deg'] for r in rs]):9.1f} "
               f"{np.mean([r['n_man'] for r in rs]):10.1f} "
               f"{np.mean([r['n_flip'] for r in rs]):5.1f} "
               f"{np.mean([r['solve_fail'] for r in rs]):8.1f} "
               f"{np.mean([r['pos_err_rms'] for r in rs]):7.3f} "
               f"{np.mean([r['hold_err'] for r in rs]):8.3f} "
-              f"{np.mean([r['step_s'] for r in rs if r['step_s'] > 0] or [0.0]):6.1f}")
+              f"{np.mean([r['step_s'] for r in rs if r['step_s'] > 0] or [0.0]):6.1f} "
+              f"{np.mean([r['t_end'] for r in rs if r['success']] or [0.0]):6.1f}")
     print(f"total {tot_ok}/{tot} ({100.0 * tot_ok / max(tot, 1):.0f}%) "
           f"in {time.perf_counter() - t0:.0f} s wall")
     return tot_ok == tot
@@ -537,6 +627,8 @@ def main():
                     help='override config, e.g. --set mpc.plan_rate=0.5')
     ap.add_argument('--seed', type=int, default=None,
                     help='seed the sensor-noise RNG (reproducible runs)')
+    ap.add_argument('--terrain-seed', type=int, default=None,
+                    help="seed of the 'random' terrain (default: the run's seed)")
     ap.add_argument('--friction', type=float, default=None,
                     help='wheel/ground friction of the SIMULATED plant only '
                          '(the controller keeps the configured value)')
@@ -557,7 +649,8 @@ def main():
     base = dict(controller=args.controller, noise=args.noise, flip=args.flip,
                 sets=args.set, duration=args.duration, push=args.push,
                 height=args.height, slope=args.slope, log_dt=args.log_dt,
-                friction=args.friction, mass_scale=args.mass_scale)
+                friction=args.friction, mass_scale=args.mass_scale,
+                terrain_seed=args.terrain_seed)
     if args.sweep:
         ok = sweep(names, base, _parse_seeds(args.seeds),
                    [float(v) for v in args.speeds.split(',')],
@@ -573,16 +666,19 @@ def main():
         ok_all &= ok
         tag = 'FELL' if res['fell'] else (
             'OK ' if ok else ('RAN ' if res['runaway'] else 'MISS'))
-        extra = f"moved={res['d_final']:+.2f}m "
+        extra = f"moved={res['d_final']:+.2f}m ends={res['stance']} "
+        if res['mid_stance']:
+            extra += f"mid={res['mid_stance']} "
         if name in TERRAIN:
             extra = (f"d={res['d_final']:+.2f}m ground={res['z_ground']:.3f}m "
-                     f"max_z={res['max_z']:.3f}m "
+                     f"max_z={res['max_z']:.3f}m ends={res['stance']} "
                      f"man={res['n_man']} flips={res['n_flip']} "
                      f"step={res['step_s']:.1f}s ")
             if name.startswith('ramp') and name != 'rampstairs':
                 extra += f"hold_err={res['hold_err']:.3f}m "
         print(f"[{tag}] {name:10s} t={res['t_end']:.2f}s {extra}"
-              f"peak_pitch={res['peak_pitch_deg']:.1f}deg sat={res['sat_frac']*100:.0f}% "
+              f"peak_pitch={res['peak_pitch_deg']:.1f}deg "
+              f"pitch_rms={res['pitch_rms_deg']:.1f}deg sat={res['sat_frac']*100:.0f}% "
               f"pos_err_rms={res['pos_err_rms']:.3f}m final={res['final_pos_err']:+.3f}m "
               f"yaw={res['yaw_rate_mean']:+.2f} solve_max={res['solve_max_ms']:.2f}ms "
               f"fails={res['solve_fail']:.0f} flip={res['flip_phase_end']:.0f} "
