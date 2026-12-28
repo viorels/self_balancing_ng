@@ -1,0 +1,4 @@
+# Training the student network (tools/train_policy.py) only; the
+# simulation and every controller run without it.  CPU build:
+#   pip install -r requirements-train.txt --index-url https://download.pytorch.org/whl/cpu
+torch>=2.2

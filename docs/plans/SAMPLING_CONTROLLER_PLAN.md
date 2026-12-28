@@ -16,8 +16,10 @@ implemented and measured one at a time, in this order.
 
 Constraints that stand:
 
-- Sampling only: no iLQG, no tracked step plan.
-- Model-based, no learned parts; simulation only for now.
+- No tracked step plan. (Until 28 December also "sampling only, no
+  iLQG" and "no learned parts": both lifted that day, see "Teacher and
+  student" at the end.)
+- Simulation only for now.
 - 2WD (balancing on one wheel pair) is the primary stair-climbing mode.
 - A change counts when a sweep says so, not a single run.
 
@@ -370,3 +372,428 @@ hours at $1.12, $4.10.
 - A run on the pod reproduced the laptop's numbers exactly (`balance2`,
   4 s, feedback on: 1.8° peak, 4 mm).
 - The pod was terminated at the end; nothing is left running.
+
+## Teacher and student (started 28 December)
+
+Decided on 28 December: the sampling controller is to be distilled into a
+small neural network (the student) that does the same job in real time,
+trained on data recorded from a planner (the teacher). The teacher need
+not be real time, so item 7 is no longer a goal for it, and iLQG is
+allowed.
+
+The plan was one teacher on one cost: the predictive sampler searches, an
+iLQG pass polishes its winner in the same plan space (the Servo
+setpoints), and the polished plan is kept only when its rollout scores
+lower on the same `DriveCost`. Everything below was built on 28 December
+and is uncommitted; every new option is off by default, and the default
+sampling controller still reproduces commit `f0c070d` exactly (`drive2`
+and `curb` from 2WD, seed 0).
+
+### Where each stage stands
+
+| # | Stage | State |
+|---|-------|-------|
+| 1 | Label quality: `tools/label_noise.py` | Built and run on the laptop (one seed) |
+| 2 | iLQG polish: `controllers/ilqg.py`, `mpc.sample_refine=ilqg` | Built; its model checks out against rollouts. With a light continuity term it gives the smoothest labels that still climb, at 4 times the cost; the posture gate is missed and nothing is swept |
+| 3 | Dataset: recorder, `mixed` scenario, `--record` | Rounds 0 and 1 recorded on the pod: 560 runs, 152 minutes of driving. Round 0 has no run that stops on a top tread; round 1 (DAgger) adds them |
+| 4 | Student: inputs, network, `policy` and `dagger` controllers | After one DAgger round: terrain 75/80, flat 30/40 (teacher 78/80, 39/40; round 0 alone 46/80, 30/40). `drive2` and `transition` still fail on every seed |
+
+### Stage 1: the sampler's actions as labels
+
+`tools/label_noise.py` drives five short runs (4WD and 2WD on the flat,
+3 s standing then 0.4 m/s; a ramp; a 10 cm curb from 2WD; stairs down) and
+reports by regime. Spread: the standard deviation of the torques when the
+planner is asked again 8 times from the same state and carried plan with
+other noise. Step: RMS change of the applied torques from one plan to the
+next. Both in percent of the torque limits, `u_d` / `u_t`. Laptop, seed 0,
+one run each: indications, not a sweep.
+
+| Regime | Spread | Step | Pitch RMS |
+|---|---|---|---|
+| rest4 | 0.8 / 2.3 | 0.7 / 2.9 | 0.9° |
+| cruise4 | 0.7 / 2.8 | 2.3 / 5.8 | 3.0° |
+| ramp (4WD) | 0.6 / 4.2 | 1.3 / 5.3 | 3.2° |
+| rest2 | 3.8 / 9.8 | 15 / 25 | 8.6° |
+| cruise2 | 6.8 / 21 | 33 / 50 | 8.9° |
+| approach (2WD) | 6.8 / 20 | 30 / 45 | 8.9° |
+| climb | 4.7 / 18 | 23 / 40 | 14.8° |
+| descend | 5.4 / 11 | 27 / 30 | 9.6° |
+
+Resting on two wheel pairs the labels are quiet. On one pair they are
+rough: the hub torque the sampler would apply differs by a fifth of its
+limit between two askings of the same state, and the torques applied jump
+by a third to a half of their limits every 10 ms. Two causes:
+
+- Nothing in the cost ties a plan's first torques to the ones being
+  applied. The input-change term only counts changes inside a plan, which
+  a 3-knot spline hardly has.
+- The hub servo turns setpoint noise into torque: 0.15 rad at 20 Nm/rad
+  is 3 Nm of a 7 Nm limit.
+
+### Teacher variants side by side
+
+Two options were built to make the labels smoother, both off by default:
+
+- **Torque continuity** (`mpc.sample_du_applied`): the input-change term
+  also counts the change from the torques being applied to a plan's first
+  ones; `mpc.sample_w_du` (0.02 by default, which with the switch does
+  next to nothing) sets how much.
+- **The iLQG polish** (`mpc.sample_refine=ilqg`), stage 2, below.
+
+The same two runs for each (2WD on the flat, then the 10 cm curb from
+2WD; seed 0, 8 repeats, laptop). Spread and step as above, `u_d` / `u_t`.
+
+| Teacher | Spread, rest2 | Step, rest2 | Spread, cruise2 | Step, cruise2 | Step, approach | At the curb's edge | Pitch RMS, rest2 |
+|---|---|---|---|---|---|---|---|
+| Sampler as it is | 3.4 / 10 | 16 / 25 | 6.4 / 22 | 34 / 51 | 28 / 42 | 1.2 s | 8.6° |
+| Sampler, continuity `w_du` 2 | 4.2 / 8.1 | 13 / 18 | 6.1 / 17 | 29 / 43 | 21 / 31 | 1.2 s | 9.1° |
+| Sampler, continuity `w_du` 8 | 5.6 / 7.6 | 9.2 / 14 | 3.8 / 6.7 | 10 / 12 | 11 / 16 | 8.7 s: held up | 8.3° |
+| iLQG polish | 6.2 / 9.1 | 33 / 34 | 7.2 / 19 | 44 / 67 | 40 / 63 | 1.1 s | 7.4° |
+| iLQG polish, continuity `w_du` 2 | 3.5 / 4.7 | 8.6 / 10 | 5.8 / 12 | 27 / 41 | 16 / 20 | 1.5 s | 7.0° |
+
+(The `w_du` 8 row is from the five-run table's runs, so its cruise2 and
+approach also hold the stretch before the stairs down.)
+
+What the rows say, each from one seed:
+
+- **Continuity alone trades smoothness against the climb.** At `w_du` 8
+  the torques are 2 to 4 times smoother and the robot is held up at the
+  curb; at 2 it climbs as before and gains little. A smooth absolute
+  value on the change (linear above a tenth of the limits, so that a
+  large deliberate move costs less) did not free the curb at 8 (10 s at
+  the edge) and was removed.
+- **The polish alone makes the torques rougher.** A plan held per stage
+  has 160 numbers where the spline has 6, and nothing in the cost asks
+  them to be smooth.
+- **The polish with a light continuity term gives the smoothest labels of
+  the variants that climb**: at rest half the sampler's spread in `u_t`
+  and half its step, on the approach half its step; while cruising a
+  fifth to a half less. It is at the curb's edge 0.3 s longer.
+- **None of them cures the tilted posture** on one wheel pair (7° to 9°
+  RMS): it is a posture, not jitter. The gate asked for 3°.
+
+### Stage 2: the iLQG polish
+
+Built as planned: stages of one feedback period, the Servo law as part of
+the dynamics, `mujoco.mjd_transitionFD` for the simulator, Gauss-Newton
+on `DriveCost.residuals`, the torque-change term through a state extended
+by the last torques, a line search of 4 step sizes each with and without
+the gains, scored by the sampler's own cost. `tools/check_ilqg.py`:
+
+- The residuals add up to the scored state terms exactly.
+- The linearised stage model predicts a moved rollout within 1% over a
+  quarter of the horizon. The state must be moved by 1e-7 only: the wheel
+  contacts are stiff (one stage maps 1 µm of height into 0.5 mm/s of
+  wheel speed).
+- At a frozen 2WD state it is the better optimiser: six steps take the
+  plan's cost from 0.90 to 0.27, six sampling rounds to 0.42 to 0.61.
+
+Against the gate:
+
+1. Sweeps no worse: not run. One curb run climbs.
+2. 2WD pitch of 3° or less: missed (7°).
+3. Label spread halved in the resting and cruising regimes: met for `u_t`
+   at rest with the continuity term, not for `u_d`, not while cruising.
+
+It costs 410 to 490 ms per plan on the laptop against 110 to 135 ms in
+the same runs (two were running side by side; alone the sampler takes
+76 ms). Of one step's 200 ms, 150 are the 400 derivative calls, which do
+not thread (7 threads were 2.5 times slower than one).
+
+So the polish stays off by default, and it is a candidate teacher only
+together with a light continuity term. Not tried: carrying its gains into
+the next replan's rollouts, more than one step per replan, continuity
+weights between 2 and 8.
+
+### Stages 3 and 4: what was built
+
+- `GoalDrivenController` in `control_sampling.py`: the state, the goal
+  that follows the commands, the stance asked, `SideSync` and the record;
+  `SamplingBalanceController` derives from it.
+- `tools/run_headless.py`: `--record DIR` (one `.npz` per run: simulator
+  state, the network's inputs, goal and stance, the sampler's setpoints
+  and torques, the torques applied, the terrain) and the scenario `mixed`
+  (the random terrain for 40 s with speeds, stops, a second in reverse,
+  pushes and mode changes drawn from the seed; it only must not fall).
+- `controllers/policy_obs.py`: the 20 inputs and the network run with
+  numpy. `tools/train_policy.py`: MLP 3 x 256, Huber loss, a tenth of the
+  runs held out (`--recompute` rebuilds the inputs from the recorded
+  states).
+- `controllers/control_policy.py`: `policy` (the network drives) and
+  `dagger` (the sampler labels every tick, the network drives a share of
+  the 0.5 s segments).
+- Test of the whole chain: one `mixed` run (terrain seed 100, 19.8 s,
+  1984 actions), a network trained on it alone, run as the controller. It
+  falls within 5 s, as 20 s of data must; the controller runs at 4.6
+  times real time on one busy core.
+
+### Round 0: the sampler recorded, the student trained and swept (28 December)
+
+**Dataset** (`data/r0`, ignored by git; logs in `data/r0_logs`). The
+sampler with its defaults, on a `cpu5c` 32 vCPU pod:
+
+| Recorded | Runs | Driving | Teacher's result |
+|---|---|---|---|
+| `mixed`, 2WD start, seeds 100 to 189 | 90 | 57.6 min for both starts | 74/90, 16 falls |
+| `mixed`, 4WD start, the same seeds | 90 | | 83/90, 7 falls |
+| The eight flat scenarios, seeds 100 to 109 | 80 | 10.7 min | 76/80, no falls: `transition` 7/10 (three never left 4WD), `drive2` 9/10 (one ended in 4WD) |
+
+260 files, 409,637 actions at 100 Hz, 146 MB. Two things about it:
+
+- **The teacher falls far more often on `mixed` than in its table**: 23
+  of 180 runs (13%), against 2 of 80. `mixed` adds pushes, mode changes,
+  stops and a second in reverse on the random terrain. The fallen runs
+  are in the training set up to the fall; nothing was cut.
+- **No run stops on a top tread.** The random terrain has no edge too
+  tall to take, so the goal is never held at one: 0 of the 345,637
+  `mixed` rows have a limited goal.
+
+**Training.** `tools/train_policy.py data/r0`, defaults (3 x 256, 60
+epochs), 15 minutes on the laptop; 26 runs (44,420 actions) held out.
+RMS error on them in percent of the torque limits, the labels' own RMS
+in brackets:
+
+| What the robot was doing | Actions | `u_d` | `u_t` |
+|---|---|---|---|
+| Flat, 4WD asked | 9,649 | 6.4 (10.2) | 11.8 (19.7) |
+| On a ramp | 6,914 | 13.5 (30.2) | 20.2 (27.6) |
+| Flat, 2WD asked | 13,746 | 18.0 (32.2) | 25.0 (35.0) |
+| At an edge (within 0.2 m) | 14,111 | 28.0 (51.4) | 28.7 (40.7) |
+| All | 44,420 | 19.7 | 23.4 |
+
+The training error is 17.9 / 21.9, so the network is not overfitting:
+what is left is what the inputs do not explain. On one wheel pair that
+is about the size of the sampler's own change from one plan to the next
+(15 to 33 / 25 to 50 in the stage 1 table).
+
+**The student against the teacher's table** (`--controller policy`, same
+seeds 0 to 4 and 0.4 m/s; laptop, 80 terrain runs in 3.6 minutes and 40
+flat runs in 36 s; logs in `data/r0_student`). 2WD start / 4WD start:
+
+| Scenario | Teacher | Student | What went wrong |
+|---|---|---|---|
+| `curb` 10 cm | 5/5, 5/5 | 5/5, 3/5 | Two falls at the curb |
+| `stairs_updown` | 5/5, 5/5 | 4/5, 5/5 | One ran away |
+| `stairs_down` | 5/5, 4/5 | 5/5, 5/5 | |
+| `ramp4` | 5/5 | 5/5 | |
+| `ramp2` | 5/5 | 5/5 | |
+| `rampstairs` | 5/5, 5/5 | 0/5, 0/5 | From 2WD four climb everything, drive off the far end of the top and carry on at 0.4 m/s, one falls; from 4WD all five fall at the first riser |
+| `stairs` (20 cm top tread) | 5/5, 5/5 | 2/5, 1/5 | Two drive over the top and on, one falls, four end short of the top or astride its riser |
+| `course` | 4/5, 5/5 | 2/5, 1/5 | From 2WD three stop at 6.0 m; from 4WD four fall at 4.1 m |
+| `random` (terrain seeds 0 to 4) | 5/5, 5/5 | 1/5, 2/5 | Seven falls |
+
+Terrain total 46/80 (teacher 78/80): 20 falls, 14 misses.
+
+| Flat scenario | Teacher | Student | Student's peak / RMS pitch (teacher's) |
+|---|---|---|---|
+| `balance4` | 5/5 | 5/5 | 1.7° / 0.6° (4° / 1.1°) |
+| `drive4` | 5/5 | 5/5 | 7° / 1.6° (11° / 2.4°) |
+| `push4` | 5/5 | 5/5 | 8° / 2.4° (11° / 2.8°) |
+| `balance2` | 5/5 | 5/5 | 10° / 8.8° (12° / 9.2°) |
+| `push2` | 5/5 | 5/5 | 14° / 9.6° (14° / 9.7°) |
+| `flip` | 5/5 | 5/5 | 18° / 9.4° (20° / 9.6°) |
+| `drive2` | 4/5 | 0/5 | 32° / 16.8° (19° / 8.9°) |
+| `transition` | 5/5 | 0/5 | 9° / 2.6° (16° / 6.0°) |
+
+Flat total 30/40 (teacher 39/40), no falls. The two that fail, each the
+same on every seed (seed 0 looked at with `-v`):
+
+- `transition`: the student never leaves 4WD. It stands there quietly
+  (pitch within 8°) when 2WD is asked. The teacher did the same in 3 of
+  its 10 recorded runs.
+- `drive2`: it drives, then settles leaning 20° to 30° with the triplets
+  turned to about 130°, between the two stances, 0.4 m past where the
+  teacher stops (1.43 m against 1.0 m). It does not fall.
+
+What round 0 says:
+
+- **One round of plain cloning already balances, drives, takes pushes,
+  ramps and stairs down, and climbs the curb and `stairs_updown`** in 17
+  runs of 20. On two wheel pairs it is steadier than its teacher (RMS
+  pitch 0.6° against 1.1° standing, 1.6° against 2.4° driving), which is
+  what averaging the labels' noise should give. On one pair it keeps the
+  teacher's tilted posture (9° RMS).
+- **The largest loss is a gap in the data, not label noise**: 10 of the
+  14 terrain misses are runs that had to stop on a top (`stairs`,
+  `rampstairs`), which round 0 never shows. Six of them drive over the
+  top and on; four do not come to stand on it.
+- **The falls are at risers**, mostly from a 4WD start (14 of 20), where
+  the held-out error is largest. Whether that is drift off the teacher's
+  states (DAgger's case) or the labels there is not separated yet.
+- The rough 2WD labels did not stop the student from balancing on one
+  pair; `drive2` and `transition` show it does not yet change stance
+  reliably.
+
+Pod: `cpu5c` 32 vCPU, $1.12/h, up 1 h 57 min, about $2.20. The `mixed`
+sweep took 62 minutes on 24 jobs and the flat one 33 minutes on 7 (the
+estimate was 35 to 50 minutes); the pod then sat idle for about 50
+minutes because the script that watched for the end counted its own
+check as a running job. Terminated; nothing is left running.
+
+### Round 1: one DAgger round (28 December)
+
+**Recorded** (`data/r1`, logs in `data/r1_logs`) with `--controller
+dagger`: the round 0 network drives half of the 0.5 s segments
+(`mpc.dagger_beta=0.5`), the sampler drives the rest and labels every
+tick. The results are those of the two driving in turns:
+
+| Recorded | Runs | Driving | Result |
+|---|---|---|---|
+| `mixed`, 2WD / 4WD start, seeds 200 to 289 | 180 | 50.7 min | 57/90 (33 falls), 70/90 (20 falls) |
+| `stairs`, 2WD / 4WD start, seeds 100 to 119 | 40 | 7.6 min | 17/20, 16/20: two falls, five over the top and on |
+| `rampstairs`, the same | 40 | 19.8 min | 2/20, 18/20: three falls, 17 over the top and on (16 of them from 2WD) |
+| `transition`, seeds 200 to 219 | 20 | 2.7 min | 7/20, 13 misses |
+| `drive2`, the same | 20 | 2.6 min | 7/20, two falls, 11 misses |
+
+300 files, 500,402 actions, 83 minutes, 177 MB; the sampler drove 50% to
+52% of the ticks. The goal is held at a top in 96,730 rows (none in
+round 0). More than half of the `rampstairs` minutes are the 17 runs that went
+over the top and drove on along the floor until the 42 s limit.
+
+**Training** on both rounds: 560 runs, 910,039 actions, 56 runs (71,918
+actions) held out. Held-out RMS error, labels' own RMS in brackets:
+
+| What the robot was doing | Actions | `u_d` | `u_t` |
+|---|---|---|---|
+| Flat, 4WD asked | 16,941 | 7.9 (13.3) | 18.5 (24.8) |
+| On a ramp | 8,089 | 17.2 (30.6) | 25.6 (32.1) |
+| Flat, 2WD asked | 22,536 | 21.4 (34.9) | 31.2 (38.3) |
+| At an edge (within 0.2 m) | 24,352 | 30.1 (52.6) | 46.0 (52.3) |
+| All | 71,918 | 22.3 | 34.3 |
+
+The errors are higher than round 0's (19.7 / 23.4). The held-out runs
+are not the same ones, and half of round 1's states are ones the network
+drove into, so the two are not comparable; what the table does say is
+that at an edge the network explains little of the hub torque label
+(46 of 52).
+
+**The student** (`data/policy_r1.npz`, logs in `data/r1_student`), same
+sweeps. 2WD start / 4WD start:
+
+| Scenario | Teacher | Round 0 student | Round 1 student | What went wrong in round 1 |
+|---|---|---|---|---|
+| `curb` 10 cm | 5/5, 5/5 | 5/5, 3/5 | 5/5, 5/5 | |
+| `stairs_updown` | 5/5, 5/5 | 4/5, 5/5 | 5/5, 5/5 | |
+| `stairs_down` | 5/5, 4/5 | 5/5, 5/5 | 5/5, 5/5 | |
+| `ramp4` | 5/5 | 5/5 | 5/5 | |
+| `ramp2` | 5/5 | 5/5 | 5/5 | |
+| `rampstairs` | 5/5, 5/5 | 0/5, 0/5 | 2/5, 5/5 | From 2WD two fall at the first riser, one ends astride the top's riser |
+| `stairs` (20 cm top tread) | 5/5, 5/5 | 2/5, 1/5 | 5/5, 5/5 | |
+| `course` | 4/5, 5/5 | 2/5, 1/5 | 5/5, 5/5 | |
+| `random` (terrain seeds 0 to 4) | 5/5, 5/5 | 1/5, 2/5 | 5/5, 3/5 | One fall, one stops at 0.9 m |
+
+Terrain total **75/80** (teacher 78/80, round 0 student 46/80): three
+falls, two misses. It is as quick as the teacher: `course` 21.5 s,
+`stairs_updown` 9.1 s, `curb` 11.1 s, `rampstairs` 11.3 to 12.6 s. The
+80 runs take 80 s on the laptop.
+
+| Flat scenario | Teacher | Round 1 student | Student's peak / RMS pitch (teacher's) |
+|---|---|---|---|
+| `balance4` | 5/5 | 5/5 | 1.7° / 0.3° (4° / 1.1°) |
+| `drive4` | 5/5 | 5/5 | 9° / 1.7° (11° / 2.4°) |
+| `push4` | 5/5 | 5/5 | 9° / 2.9° (11° / 2.8°) |
+| `balance2` | 5/5 | 5/5 | 9° / 7.9° (12° / 9.2°) |
+| `push2` | 5/5 | 5/5 | 16° / 9.8° (14° / 9.7°) |
+| `flip` | 5/5 | 5/5 | 15° / 9.9° (20° / 9.6°) |
+| `drive2` | 4/5 | 0/5 | 26° / 14.6° (19° / 8.9°) |
+| `transition` | 5/5 | 0/5 | 26° / 5.1° (16° / 6.0°) |
+
+Flat total 30/40, unchanged, no falls. The two failures changed shape
+(seed 0 with `-v`; every seed ends the same way):
+
+- `drive2` now stops where it should (1.09 m, the teacher 1.0 m) and
+  then leans: over 4 s the triplets creep from 85° to 128° and the body
+  to 25°, between the two stances.
+- `transition` now rises to 2WD, but only 4 s after it is asked, when
+  the drive command ends, and it is still in 2WD 2 s after 4WD is asked
+  again. The teacher is slow at this too: in round 0's ten recorded runs
+  it rose 2.6 to 4.2 s after being asked, and three were counted as
+  never leaving 4WD. So
+  the labels for "standing on four wheels, 2WD asked" mostly say stay.
+
+What round 1 says:
+
+- **DAgger did what it is for.** One round closed most of the gap on
+  terrain, including `course` and `random`, whose terrain the student
+  never saw (10/10 and 8/10). `curb` is not in the data as such either
+  (10/10).
+- **`stairs` and `rampstairs` are now tested on the geometry they were
+  trained on** (other noise seeds). Their 17/20 shows the student can
+  hold a top, not that it would on other stairs.
+- **The stance changes on the flat are the open failure**, and the
+  teacher is weak there itself (rise late or not at all; `drive2` 4/5 in
+  its own table, 9/10 in round 0's recording). More rounds of the same
+  teacher may not fix what the teacher does not do reliably.
+- The teacher's falls are still in the data (76 of 360 `mixed` runs over
+  both rounds); it did not stop the student reaching 75/80.
+
+Pod: `cpu5c` 32 vCPU, $1.12/h, up 1 h 33 min, about $1.73 (estimate 65
+to 75 minutes). The `stairs` and `rampstairs` sweep was the long one, 91
+minutes on 6 jobs, because of the runs that drove on to the time limit;
+`mixed` took 66 minutes on 22 jobs. Terminated; nothing is left running.
+
+### What is next
+
+Not decided. What round 1 points at, in order:
+
+1. **The stance changes** (`transition`, `drive2`'s stop). First find
+   out on the laptop why the teacher rises late and why its labels let
+   the triplets creep at rest in 2WD: `tools/label_noise.py` on those
+   two scenarios, and the teacher alone on `transition` with `-v`. A
+   teacher fix (cost on the stance asked) goes before more data.
+2. **How far the student holds outside the nominal case**: the rows of
+   the teacher's table for other curb heights, speeds, body mass and
+   friction, and `stairs` / `rampstairs` at other riser heights
+   (`--height`). Laptop, minutes.
+3. A second DAgger round with the round 1 network, once 1 has changed
+   the teacher or shown it need not change. For `rampstairs` cap the run
+   once it is past the top, so the pod does not record floor driving.
+4. The teacher's falls in the data, and the smoother teachers (polish
+   with continuity `w_du` 2): only if 1 to 3 leave the risers as the
+   limit.
+
+### If `data/` is lost
+
+`data/` is not in git (323 MB of recordings, two networks of 1.1 MB).
+The commands below rebuild it in this order, each step needing the one
+before: record round 0 (pod, about 1 h), train `policy_r0.npz` (laptop,
+15 min), record round 1 with that network driving (pod, about 1.5 h),
+train `policy_r1.npz`. About $3.50 of pod time; pod setup under "Sweeps
+on the pod, as they went". The seeds are fixed, so round 0 should come
+out the same. The networks, and so round 1's recording, are not
+guaranteed to: training was not checked to give the same weights twice,
+and a slightly different round 0 network drives into other states.
+Expect an equivalent student, not the same file. Keeping copies of the
+two `.npz` networks avoids all of it for running the student; keeping
+`data/r0` and `data/r1` avoids the pod.
+
+Commands:
+
+    # label quality of a teacher variant
+    .venv/bin/python tools/label_noise.py --set mpc.sample_du_applied=true --set mpc.sample_w_du=2
+    # the iLQG checks
+    .venv/bin/python tools/check_ilqg.py
+    # round 0 (pod, the two side by side: --jobs 24 and --jobs 7)
+    .venv/bin/python tools/run_headless.py mixed --controller sampling --sweep \
+        --seeds 100-189 --speeds 0.4 --jobs 24 --record data/r0
+    .venv/bin/python tools/run_headless.py flat --controller sampling --sweep \
+        --seeds 100-109 --speeds 0.4 --jobs 7 --record data/r0
+    .venv/bin/python tools/train_policy.py data/r0 --out data/policy_r0.npz
+    # the student against the teacher's table (real time: the laptop will do)
+    .venv/bin/python tools/run_headless.py curb stairs_updown stairs_down ramp4 ramp2 \
+        rampstairs stairs course random --controller policy --sweep --seeds 0-4 \
+        --speeds 0.4 --set mpc.policy_path=data/policy_r0.npz
+    .venv/bin/python tools/run_headless.py flat --controller policy --sweep --seeds 0-4 \
+        --speeds 0.4 --set mpc.policy_path=data/policy_r0.npz
+    # a DAgger round: the network drives half of the segments (round 1 on
+    # the pod: these three side by side on 22, 6 and 3 jobs)
+    .venv/bin/python tools/run_headless.py mixed --controller dagger --sweep \
+        --seeds 200-289 --speeds 0.4 --jobs 22 --record data/r1 \
+        --set mpc.policy_path=data/policy_r0.npz --set mpc.dagger_beta=0.5
+    .venv/bin/python tools/run_headless.py stairs rampstairs --controller dagger --sweep \
+        --seeds 100-119 --speeds 0.4 --jobs 6 --record data/r1 \
+        --set mpc.policy_path=data/policy_r0.npz --set mpc.dagger_beta=0.5
+    .venv/bin/python tools/run_headless.py transition drive2 --controller dagger --sweep \
+        --seeds 200-219 --speeds 0.4 --jobs 3 --record data/r1 \
+        --set mpc.policy_path=data/policy_r0.npz --set mpc.dagger_beta=0.5
+    .venv/bin/python tools/train_policy.py data/r0 data/r1 --out data/policy_r1.npz

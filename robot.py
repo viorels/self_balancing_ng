@@ -24,6 +24,8 @@ from controllers.base import StateReference
 from controllers.control_lqr import LQRBalanceController
 from controllers.control_mpc import MPCBalanceController
 from controllers.control_sampling import SamplingBalanceController
+from controllers.control_policy import (DaggerController,
+                                        PolicyBalanceController)
 from controllers.lean_trajectory import LeanTrajectory
 
 
@@ -120,9 +122,14 @@ class TribotBalanceBot:
             self.controller = LQRBalanceController(config)
         elif ctrl_type == 'sampling':
             self.controller = SamplingBalanceController(config)
+        elif ctrl_type == 'policy':
+            self.controller = PolicyBalanceController(config)
+        elif ctrl_type == 'dagger':
+            self.controller = DaggerController(config)
         else:
             raise ValueError(f"Unknown controller '{config.sim.controller}': "
-                             "choose 'mpc', 'lqr' or 'sampling'")
+                             "choose 'mpc', 'lqr', 'sampling', 'policy' "
+                             "or 'dagger'")
         self.controller.attach_sim(model, data)
 
         # Two motors (one per side)

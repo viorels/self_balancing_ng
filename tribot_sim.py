@@ -9,14 +9,16 @@ USAGE:
     python3 tribot_sim.py [--terrain NAME] [--height M] [--slope DEG]
                           [--mode 4wd|2wd] [--drive V] [--drive-at T]
                           [--drive-for S] [--seed N] [--no-follow]
-                          [--controller mpc|lqr|sampling] [--terrain-seed N]
+                          [--controller mpc|lqr|sampling|policy]
+                          [--policy NPZ] [--terrain-seed N]
 
     --terrain     flat, stairs, stairs_updown, stairs_down, curb, ramp,
                   rampstairs, course (ramp, curb and stairs in one line) or
                   random (a seeded mix of them, --terrain-seed N);
                   default: the terrain configured in config.py
-    --controller  mpc (default), lqr, or sampling: the predictive sampler
-                  as the whole controller (slower than real time)
+    --controller  mpc (default), lqr, sampling: the predictive sampler
+                  as the whole controller (slower than real time), or
+                  policy: the network trained on it (--policy its weights)
     --height M    riser height of every step (m)
     --slope DEG   ramp angle (deg)
     --mode        start in 4WD (default) or balancing in 2WD
@@ -171,9 +173,12 @@ def _parse_args():
                     help='ramp angle (deg)')
     ap.add_argument('--mode', choices=('4wd', '2wd'), default=None,
                     help='start mode (default: as configured, 4WD)')
-    ap.add_argument('--controller', choices=('mpc', 'lqr', 'sampling'),
+    ap.add_argument('--controller',
+                    choices=('mpc', 'lqr', 'sampling', 'policy'),
                     default=None,
                     help='balance controller (default: as configured, mpc)')
+    ap.add_argument('--policy', default=None, metavar='NPZ',
+                    help="weights of the 'policy' controller's network")
     ap.add_argument('--terrain-seed', type=int, default=None,
                     help="seed of the 'random' terrain")
     ap.add_argument('--no-follow', action='store_true',
@@ -210,6 +215,8 @@ def run_simulation(args=None):
 
     if args.controller is not None:
         CONFIG.sim.controller = args.controller
+    if args.policy is not None:
+        CONFIG.mpc.policy_path = args.policy
     if args.terrain_seed is not None:
         CONFIG.terrain.random_seed = args.terrain_seed
 

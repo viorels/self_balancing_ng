@@ -28,6 +28,9 @@ Terrain scenarios: stairs         configured box stairs, hold the top
                                   riser, --slope: steepest ramp)
                    (--mode 4wd|2wd start mode, --speed, --height, --slope)
 Groups:            all (flat + stairs), flat, terrain
+To record data:    mixed          the random terrain, driven for 40 s with
+                                  speeds, stops, pushes and mode changes
+                                  drawn from the seed; it only must not fall
 
 A terrain scenario succeeds when the robot has not fallen, stands where the
 scenario ends (on the top in a stance, not astride its riser; or back on
@@ -44,6 +47,10 @@ Sweep:
     .venv/bin/python tools/run_headless.py stairs --sweep [--seeds 0-19]
         [--speeds 0.2,0.4,1.0] [--modes 2wd,4wd] [--jobs N]
 runs every combination in parallel and prints success rates.
+
+--record DIR writes the actions of every run there, one .npz each (the
+sampling, policy and dagger controllers): the training data of
+tools/train_policy.py.
 """
 
 from __future__ import annotations
@@ -87,9 +94,15 @@ FLAT = ['balance4', 'balance2', 'drive4', 'drive2', 'transition',
         'push4', 'push2', 'flip']
 TERRAIN = ['stairs', 'stairs_updown', 'stairs_down', 'curb',
            'ramp4', 'ramp2', 'rampstairs', 'course', 'random']
+# Not a test: a random terrain driven with commands, pushes and mode
+# changes drawn from the seed, to record training data on (--record).
+MIXED = 'mixed'
 # Scenarios whose start mode follows --mode.
 MODE_ARG = ('stairs', 'stairs_updown', 'stairs_down', 'curb', 'rampstairs',
-            'course', 'random')
+            'course', 'random', MIXED)
+# Controllers that read the simulator's state and are told a goal
+# (controllers/control_sampling.py: GoalDrivenController).
+GOAL_DRIVEN = ('sampling', 'policy', 'dagger')
 
 
 ground_at = profile_height
@@ -105,7 +118,8 @@ def setup_terrain(cfg, scenario, height=None, slope=None):
     """
     t = cfg.terrain
     preset = ('flat' if scenario in FLAT else
-              'ramp' if scenario in ('ramp4', 'ramp2') else scenario)
+              'ramp' if scenario in ('ramp4', 'ramp2') else
+              'random' if scenario == MIXED else scenario)
     try:
         spawn_d = apply_preset(cfg, preset, height, slope)
     except ValueError:
@@ -164,6 +178,8 @@ def default_duration(scenario, speed, cfg, base):
         t = cfg.terrain
         dist = t.ramp_start_x + 2.0 * t.ramp_length + t.ramp_plateau_length + 0.6
         return max(base, 5.0 + 1.3 * dist / v)
+    if scenario == MIXED:
+        return max(base, 40.0)
     return base
 
 
@@ -210,9 +226,65 @@ def push(robot, impulse_ns, duration=0.05):
     return {'t_end': None, 'force': force, 'duration': duration}
 
 
+def mixed_events(rng, duration, speed, set_v, do_push, toggle):
+    """Events of the `mixed` scenario: from 1 s on the robot drives
+    forward, and every 2 to 5 s something changes: another speed (0.5 to
+    1.5 times `speed`), a stop of 1 to 2.5 s, 1 s in reverse, a push
+    either way (0.3 to 1.2 N s), or the other drive mode."""
+    def forward():
+        return float(np.clip(speed * rng.uniform(0.5, 1.5), 0.15, 0.6))
+
+    v = forward()
+    events = [(1.0, lambda t, v=v: set_v(v))]
+    t = 1.0
+    while True:
+        t += float(rng.uniform(2.0, 5.0))
+        if t >= duration - 1.0:
+            return events
+        kind = rng.choice(['speed', 'stop', 'reverse', 'push', 'toggle'],
+                          p=[0.35, 0.2, 0.1, 0.2, 0.15])
+        if kind == 'speed':
+            v = forward()
+            events.append((t, lambda t, v=v: set_v(v)))
+        elif kind in ('stop', 'reverse'):
+            hold = 1.0 if kind == 'reverse' else float(rng.uniform(1.0, 2.5))
+            events.append((t, lambda t, w=(-0.2 if kind == 'reverse' else 0.0):
+                           set_v(w)))
+            t += hold
+            events.append((t, lambda t, v=v: set_v(v)))
+        elif kind == 'push':
+            events.append((t, do_push(float(rng.choice([-1.0, 1.0])
+                                            * rng.uniform(0.3, 1.2)))))
+        else:
+            events.append((t, lambda t: toggle()))
+
+
+def save_record(path, ctrl, cfg, meta):
+    """Write a controller's record (GoalDrivenController.recording) as one
+    .npz: its arrays, the terrain profile, and `meta` (JSON) with what is
+    needed to build the run again."""
+    import dataclasses
+    import json
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        commit = subprocess.run(['git', '-C', root, 'rev-parse', '--short',
+                                 'HEAD'], capture_output=True, text=True,
+                                timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        commit = ''
+    meta = dict(meta, commit=commit, controller=cfg.sim.controller,
+                terrain=dataclasses.asdict(cfg.terrain),
+                u_max=[float(v) for v in ctrl.u_max])
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    np.savez_compressed(path, meta=json.dumps(meta),
+                        profile=np.array(terrain_profile(cfg), float),
+                        **ctrl.recording())
+
+
 def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         mode='2wd', log_dt=0.1, height=None, slope=None, friction=None,
-        mass_scale=1.0):
+        mass_scale=1.0, record=None, meta=None):
     events = []          # (time, callable)
     triplet0 = 0.0
     if scenario in ('balance2', 'drive2', 'push2', 'flip', 'ramp2') or \
@@ -227,6 +299,11 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
                                     spawn_d=spawn_d, spawn_z=spawn_z,
                                     friction=friction, mass_scale=mass_scale)
     ctrl = robot.controller
+    if record:
+        if not hasattr(ctrl, 'start_recording'):
+            raise SystemExit(f"--record: the '{cfg.sim.controller}' "
+                             "controller keeps no record")
+        ctrl.start_recording()
     if triplet0 != 0.0:
         robot.drive_mode = DriveMode.TWO_WD
         robot.triplet_base_angle = triplet0
@@ -268,6 +345,10 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         events += [(1.5, do_push(push_ns, 0.05))]
     elif scenario in TERRAIN:
         events += [(1.0, lambda t: set_v(speed))]
+    elif scenario == MIXED:
+        events += mixed_events(
+            np.random.default_rng(int(np.random.randint(2 ** 31))),
+            duration, speed, set_v, do_push, robot.toggle_drive_mode)
 
     stand = cfg.robot.wheel_radius + cfg.robot.triplet_radius
 
@@ -310,7 +391,8 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
     z_top = max(z for _, z in profile)
     been_over = False        # 'over' goal: stood on the top, d_min along
     t_past = None            # since when the robot has been where the run ends
-    early_end = cfg.sim.controller == 'sampling'
+    early_end = cfg.sim.controller in GOAL_DRIVEN
+    d_last = profile[-2][0] if len(profile) > 1 else math.inf
     d_hold = 0.0             # 'top' goal: where it came to stand
     d_far, t_far = -math.inf, 0.0   # furthest it has been, and since when
     t_step0 = None           # start of the planned step in progress
@@ -381,6 +463,9 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
                 d_far, t_far = d_now, t
             if early_end and t - t_far > 15.0:
                 break
+        # The mixed scenario ends once the robot is past the terrain.
+        if scenario == MIXED and -float(data.qpos[0]) > d_last + 0.5:
+            break
         tel = ctrl.get_telemetry()
         phase = (int(tel.get('flip_phase', 0)), int(tel.get('exec_phase', 0)))
         # A manoeuvre starts when a planned step (ExecPhase.SWEEP) begins;
@@ -469,6 +554,10 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         'min_x': min_x,
         'max_z': max_z,
     }
+    if record:
+        save_record(record, ctrl, cfg, dict(
+            meta or {}, scenario=scenario, mode=mode, speed=speed,
+            fell=bool(fell), t_end=ticks * dt))
     if verbose:
         print(f"    {'t':>5s} {'pitch':>7s} {'pos':>7s} {'u_d':>6s} {'u_t':>6s} "
               f"{'4wd':>4s} {'step':>4s} {'phiL':>7s} {'phiR':>7s} "
@@ -521,6 +610,14 @@ def run_spec(spec):
     cfg = build_config(spec)
     plant = dict(friction=spec.get('friction'),
                  mass_scale=spec.get('mass_scale', 1.0))
+    if spec.get('record'):
+        # One file per run, named by what tells the runs of a sweep apart.
+        plant.update(
+            record=os.path.join(
+                spec['record'], f"{name}_{spec['mode']}_v{spec['speed']:g}"
+                f"_s{spec['seed']}.npz"),
+            meta=dict(seed=spec['seed'], sets=list(spec['sets']),
+                      terrain_seed=spec.get('terrain_seed')))
     if spec.get('quiet'):
         with Quiet():
             res = run(cfg, name, duration, push_ns=spec['push'],
@@ -634,6 +731,9 @@ def main():
                          '(the controller keeps the configured value)')
     ap.add_argument('--mass-scale', type=float, default=1.0,
                     help='scale the body mass of the SIMULATED plant only')
+    ap.add_argument('--record', default=None, metavar='DIR',
+                    help="write every run's actions there, one .npz each "
+                         "(sampling, policy and dagger controllers)")
     ap.add_argument('--sweep', action='store_true',
                     help='run seeds x speeds x modes in parallel, print rates')
     ap.add_argument('--seeds', default='0-9', help='sweep seeds, e.g. 0-19 or 1,3,5')
@@ -650,7 +750,7 @@ def main():
                 sets=args.set, duration=args.duration, push=args.push,
                 height=args.height, slope=args.slope, log_dt=args.log_dt,
                 friction=args.friction, mass_scale=args.mass_scale,
-                terrain_seed=args.terrain_seed)
+                terrain_seed=args.terrain_seed, record=args.record)
     if args.sweep:
         ok = sweep(names, base, _parse_seeds(args.seeds),
                    [float(v) for v in args.speeds.split(',')],

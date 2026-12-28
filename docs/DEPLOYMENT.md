@@ -59,6 +59,11 @@ Headless checks (no viewer needed):
 .venv/bin/python tools/sample_step.py --height 0.10 --seeds 0-9       # ... success over ten sampler seeds
 .venv/bin/python tools/run_headless.py course --controller sampling --seed 0   # the sampler as the whole controller (slow: about 8x real time)
 .venv/bin/python tools/run_headless.py flat --controller sampling --sweep --seeds 0-4 --speeds 0.4   # ... its flat scenarios over five seeds
+.venv/bin/python tools/label_noise.py                    # the sampling controller's actions as training labels, by regime
+.venv/bin/python tools/check_ilqg.py                     # the iLQG polish against rollouts, at a 2WD balancing state
+.venv/bin/python tools/run_headless.py mixed --controller sampling --sweep --seeds 100-129 --speeds 0.4 --record data/r0   # record training data
+.venv/bin/python tools/train_policy.py data/r0 --out data/policy_r0.npz   # train the network (needs requirements-train.txt)
+.venv/bin/python tools/run_headless.py flat --controller policy --set mpc.policy_path=data/policy_r0.npz   # run the network as the controller
 ```
 
 ## Running

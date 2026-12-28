@@ -250,6 +250,15 @@ class PlannerModel:
                     lo=lo, hi=hi, off=off)
 
 
+def torque_limits(config):
+    """Largest inputs [u_d, u_t] a planner may ask for: both sides'
+    torque, less what is kept for the yaw loop and the left/right hub
+    correction (SideSync)."""
+    m = config.mpc
+    return np.array([2.0 * config.motor.max_torque * (1.0 - m.yaw_reserve),
+                     2.0 * m.triplet_torque_max * (1.0 - m.leg_reserve)])
+
+
 class SideSync:
     """
     Keeps the two sides together under a planner that commands them
@@ -337,6 +346,8 @@ class SampledCost:
         self.w_du = m.sample_w_du
         self.w_terminal = 0.0          # DriveCost sets it
         self.tilt_limit = m.sample_tilt_limit
+        self.u_prev = None             # torques being applied (the sampling
+                                       # controller sets it, if asked to)
 
     def _abs(self, x, p=None):
         p = self.p if p is None else p
@@ -359,6 +370,13 @@ class SampledCost:
         run = sum(t.values())
         du = np.diff(u, axis=1)
         smooth = self.w_du * ((du ** 2) @ self.w_u).mean(axis=1) / self.pm.dt
+        if self.u_prev is not None:
+            # A plan's first torques also count as a change, from the
+            # torques being applied: without this nothing ties one plan to
+            # the last, and the torques jump at every replan.
+            first = (u[:, 0] - self.u_prev) ** 2
+            smooth = smooth + self.w_du * (first @ self.w_u) \
+                / (u.shape[1] * self.pm.dt)
         fallen = (np.abs(f['theta']) > self.tilt_limit).any(axis=1)
         # Where a rollout ends counts once more, `w_terminal` times: the
         # horizon is short, and a plan that ends badly placed is worse
@@ -484,6 +502,31 @@ class DriveCost(SampledCost):
         self.four_wd = bool(four_wd)
         self.limits = limits
 
+    def residuals(self, states, tau):
+        """The state terms as residuals (..., 6), for states (..., nstate)
+        reached `tau` seconds into a rollout: the cost of a state is the
+        sum of w * norm(r) over `norms()` (controllers/ilqg.py takes its
+        derivatives from this; `terms` is what a rollout is scored
+        with)."""
+        pm = self.pm
+        f = pm.features(states)
+        b = pm.balance(f, self.fall_time, self.four_wd and self.rest4)
+        goal = np.clip(self.target + self.v_ref * np.asarray(tau), *self.limits)
+        ahead = b['com'] if self.goal_com else f['d']
+        z_ref = (pm.ground(f['d']) - pm.stepped(f['d']) + pm.stepped(goal)
+                 + self.stand - (self.drop_4wd if self.four_wd else 0.0))
+        return np.stack([ahead - goal, f['z'] - z_ref,
+                         b['com_dot'] - self.v_ref, b['off'], f['theta'],
+                         f['c_dot']], axis=-1)
+
+    def norms(self):
+        """(weight, p) of each residual: p None for a square, else the
+        smooth absolute value that turns linear at p."""
+        up = self.p_upright if self.p_upright > 0.0 else None
+        return [(self.w_goal, self.p), (self.w_height, self.p),
+                (self.w_vel, None), (self.w_balance, self.p),
+                (self.w_upright, up), (self.w_spin, None)]
+
     def terms(self, states, u):
         pm = self.pm
         f = pm.features(states)
@@ -587,9 +630,8 @@ class PredictiveSampler:
         self.tau = np.linspace(0.0, self.horizon, self.K)      # knot times
         self.t_steps = np.arange(self.n) * pm.dt
         self.sigma = np.array(m.sample_noise, float)
-        u_d = 2.0 * config.motor.max_torque * (1.0 - m.yaw_reserve)
-        u_t = 2.0 * m.triplet_torque_max * (1.0 - m.leg_reserve)
-        self.u_max = np.array([u_d, u_t])
+        self.u_max = torque_limits(config)
+        u_d = self.u_max[0]
         self.servo = Servo(pm, config, self.u_max) if feedback else None
         self.primitives = bool(m.sample_primitives) and feedback
         self.offer = True              # the fixed candidates (the controller
@@ -632,6 +674,20 @@ class PredictiveSampler:
     def close(self):
         self.pool.close()
 
+    def get_state(self) -> dict:
+        """What a replan depends on besides its arguments: the carried
+        plan and the noise generator (tools/label_noise.py asks for the
+        same plan several times)."""
+        return dict(P=self.P.copy(), t0=self.t0, plans=self.plans,
+                    best_cost=self.best_cost, scale=self.scale,
+                    rng=self.rng.bit_generator.state)
+
+    def set_state(self, st: dict) -> None:
+        self.P = st['P'].copy()
+        self.t0, self.plans = st['t0'], st['plans']
+        self.best_cost, self.scale = st['best_cost'], st['scale']
+        self.rng.bit_generator.state = st['rng']
+
     def _spline(self, P, t):
         """Plan P (..., K, NU) at times t (linear, held past the last knot)."""
         t = np.clip(np.atleast_1d(t), 0.0, self.horizon)
@@ -647,26 +703,42 @@ class PredictiveSampler:
         """Roll the candidate plans cand (N, K, NU) out from `state`;
         returns the states (N, n, nstate) and the torques applied
         (N, n, NU)."""
+        return self.roll(state, self._spline(cand, self.t_steps))
+
+    def roll(self, state, a, adjust=None):
+        """Roll plans given per simulator step, a (N, n, NU), out from
+        `state`.  With the feedback, `adjust(j, x, u_last)` may change
+        the setpoints of the piece that starts at step j from the states x
+        (N, nstate) reached and the torques (N, NU) of the piece before
+        (None at the start) (controllers/ilqg.py: its line search); the
+        setpoints used are then also returned, one row per piece."""
         pm = self.pm
-        a = self._spline(cand, self.t_steps)             # (N, n, NU)
-        x0 = np.tile(state, (len(cand), 1))
+        x0 = np.tile(state, (len(a), 1))
         if self.servo is None:
             states, _ = self.pool.rollout(pm.model, self.datas, x0,
                                           pm.controls(a))
             return states, a
         # Closed loop: the feedback acts at the start of every piece, on
         # the state the rollout has reached, and its torques are held.
-        states = np.empty((len(cand), self.n, pm.nstate))
-        u = np.empty((len(cand), self.n, NU))
+        states = np.empty((len(a), self.n, pm.nstate))
+        u = np.empty((len(a), self.n, NU))
+        used = []
+        uj = None
         for j in range(0, self.n, self.servo.steps):
             k = min(self.servo.steps, self.n - j)
-            uj = self.servo.torques(x0, a[:, j])
+            aj = a[:, j]
+            if adjust is not None:
+                aj = np.clip(aj + adjust(j, x0, uj), -self.a_max, self.a_max)
+                used.append(aj)
+            uj = self.servo.torques(x0, aj)
             piece, _ = self.pool.rollout(
                 pm.model, self.datas, x0,
                 np.repeat(pm.controls(uj)[:, None, :], k, axis=1))
             states[:, j:j + k] = piece
             u[:, j:j + k] = uj[:, None, :]
             x0 = piece[:, -1]
+        if adjust is not None:
+            return states, u, np.stack(used, axis=1)
         return states, u
 
     def _fixed(self, state):

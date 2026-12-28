@@ -29,7 +29,8 @@ class SimConfig:
     gravity: float = -9.81
     timestep: float = 1.0 / 500.0       # 500 Hz physics
     sim_duration: float = 600.0
-    controller: str = 'mpc'             # 'mpc' (default), 'lqr' or 'sampling'
+    controller: str = 'mpc'             # 'mpc' (default), 'lqr', 'sampling',
+                                        # 'policy' or 'dagger'
     mjcf_path: str = 'tribot_description/mjcf/tribot.xml'
     initial_pitch: float = -0.03        # rad (~1.7°)
     initial_height: float = 0.118       # m
@@ -256,6 +257,9 @@ class MPCConfig:
         default_factory=lambda: [0.02, 0.002])
     sample_w_du: float = 0.02          # input change between steps (same units,
                                        #    per second)
+    sample_du_applied: bool = False    # the input change also counts from
+                                       #    the torques being applied to a
+                                       #    plan's first ('sampling' controller)
     sample_tilt_limit: float = 1.0     # rad, a rollout past this has fallen
     # The sampler as the controller (config.sim.controller = 'sampling',
     # controllers/control_sampling.py): the same planner with DriveCost,
@@ -277,6 +281,9 @@ class MPCConfig:
                                        #    pair and it never comes down
     sample_first_iters: int = 20       # sampling rounds of the first plan,
                                        #    which starts from nothing
+    sample_iters: int = 1              # sampling rounds of every later plan
+                                       #    (more than one only makes sense
+                                       #    off line: each costs a full round)
     # Beyond Gaussian noise around the last plan.
     sample_w_terminal: float = 1.0     # the last step of a rollout counts
                                        #    this many times its mean again (a
@@ -295,6 +302,28 @@ class MPCConfig:
     sample_noise_stall: float = 3.0    #    largest scale while held up
     sample_stall_time: float = 1.0     # s without 2 cm of progress towards a
                                        #    goal further than 5 cm: held up
+    # A polish of the sampler's plan (controllers/ilqg.py), with the
+    # feedback only.  Not real time: it is for a planner whose actions are
+    # recorded to train a network.
+    sample_refine: str = 'none'        # 'ilqg': after each sampling round a
+                                       #    step of iLQG from its winner, kept
+                                       #    if its rollout costs less
+    sample_refine_iters: int = 1       # iLQG steps per sampling round at most
+    sample_refine_mu: float = 1.0      # its regularisation at the start, on
+                                       #    setpoint changes in units of the
+                                       #    sampler's noise (it adapts)
+    sample_refine_steps: List[float] = field(  # step sizes of its line search
+        default_factory=lambda: [1.0, 0.5, 0.25, 0.1])
+    sample_refine_margin: float = 0.0  # it must beat the sampler by this
+    # The student (controllers/control_policy.py): a network trained on
+    # the sampling controller's recorded actions (tools/train_policy.py).
+    policy_path: str = ''              # its weights (.npz), for the 'policy'
+                                       #    and 'dagger' controllers
+    dagger_beta: float = 1.0           # 'dagger': the chance that the
+                                       #    sampling controller drives a
+                                       #    segment (else the network does;
+                                       #    the sampler labels every tick)
+    dagger_segment: float = 0.5        # s, length of a segment
     # Feedback inside the rollouts (sampling_planner.Servo), 'sampling'
     # controller only: the plan is then [drive torque, hub angle].
     sample_feedback: bool = True

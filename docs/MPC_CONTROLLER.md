@@ -32,12 +32,15 @@ terrain probe ─► TerrainMap (ground profile, risers and drops, hub located o
 | `controllers/triplet_planner.py` | Event layer: per-side hub references, 4WD/2WD transitions, emergency flip |
 | `controllers/sampling_planner.py` | Experimental: predictive sampling on the full MuJoCo scene (see "Sampling planner") |
 | `controllers/control_sampling.py` | Experimental: that sampler as the whole controller, `config.sim.controller = 'sampling'` (see "Sampling controller") |
+| `controllers/ilqg.py` | Experimental: an iLQG step on the sampler's plan, kept when it scores lower (see "Teacher and student") |
+| `controllers/policy_obs.py`, `controllers/control_policy.py` | Experimental: the network trained on the sampling controller, its inputs, and the `policy` and `dagger` controllers |
 | `controllers/mpc_plant.py` | The original flat-ground model with two modes; kept as the regression reference and used while a flip runs |
 | `tools/run_headless.py` | Scripted scenarios without the viewer (flat, stairs, curbs, ramps, the mixed course); `--sweep` for success rates; `--friction`, `--mass-scale` to perturb the simulated plant only |
 | `tools/validate_mpc_plant.py` | Both models against MuJoCo, per contact mode, and with the body mass scaled |
 | `tools/validate_terrain_map.py` | The terrain map against the configured geometry |
 | `tools/plan_step.py` | Print a step plan and replay it in the simulator; fails unless the replay stays on the plan |
 | `tools/sample_step.py` | A step or a staircase taken by the sampling planner alone; `--view` to watch it |
+| `tools/label_noise.py`, `tools/check_ilqg.py`, `tools/train_policy.py` | The sampling controller's actions as training labels; checks of the iLQG step; training of the network |
 | `tribot_sim.py --terrain NAME` | The viewer on any of the demo terrains (see `docs/DEPLOYMENT.md`) |
 | `robot.py` (`_probe_terrain`) | Forward-looking terrain probe (ToF model): ground height every centimetre up to 0.8 m ahead of the hub |
 
@@ -540,6 +543,59 @@ Limits:
   1.0 m/s), which the open-loop version, never balancing on one pair, did
   not.
 - Planar: the yaw command works through `SideSync` only.
+
+## Teacher and student (experimental)
+
+The sampling controller is to be distilled into a small network that does
+the same job in real time. The sampling controller is the teacher: it
+need not be real time, and its actions are recorded as training data.
+Measurements, and what is decided and what is not:
+`docs/plans/SAMPLING_CONTROLLER_PLAN.md`, "Teacher and student".
+
+For the teacher (all off by default; set with `--set`):
+
+- **Torque continuity** (`mpc.sample_du_applied`, with `mpc.sample_w_du`
+  raised). The cost's input-change term then also counts the change from
+  the torques being applied to a plan's first ones. Without it nothing
+  ties one plan to the last and the torques jump at every replan. At a
+  weight that smooths the torques well the robot is held up at a curb;
+  see the plan doc for the numbers.
+- **iLQG polish** (`controllers/ilqg.py`, `mpc.sample_refine = 'ilqg'`).
+  After each sampling round one step of iLQG from the sampler's winner,
+  kept only if its rollout scores lower on the same cost. It works in the
+  sampler's plan space (the `Servo` setpoints, one pair per 10 ms stage,
+  the feedback law part of the dynamics), with MuJoCo's finite-difference
+  derivatives and a Gauss-Newton model of `DriveCost`
+  (`DriveCost.residuals`). The plan is then held per stage instead of as
+  three spline knots. `tools/check_ilqg.py` checks its model against
+  rollouts.
+- **More sampling rounds per replan** (`mpc.sample_iters`).
+- `tools/label_noise.py` measures the teacher's actions as labels: their
+  spread when the same state is asked again with other noise, and their
+  change from one plan to the next, by regime.
+
+The data and the student:
+
+- **Record.** `GoalDrivenController` (the base of the sampling controller,
+  in `control_sampling.py`) keeps every action: simulator state, the
+  network's inputs, goal, stance asked, the sampler's setpoints and
+  torques. `tools/run_headless.py --record DIR` writes one `.npz` per
+  run; the `mixed` scenario is a random terrain driven with speeds,
+  stops, pushes and mode changes drawn from the seed.
+- **Inputs** (`controllers/policy_obs.py`, 20 numbers): body pitch and
+  rate, speed, cluster angle (as `sin 3c`, `cos 3c`) and rate, hub height,
+  goal offset, speed and stance asked, the two nearest edges ahead and
+  behind (distance and height), ground slope under the hub and at the
+  goal. From the simulator's true state and the configured terrain, as
+  the teacher's.
+- **Network.** MLP, ELU, tanh output: the torques `[u_d, u_t]` as
+  fractions of their limits, every 10 ms. `tools/train_policy.py` trains
+  it with PyTorch (`requirements-train.txt`) and writes an `.npz` that
+  `policy_obs.Policy` runs with numpy.
+- **Controllers** (`control_policy.py`). `policy`: the network drives;
+  the goal logic and `SideSync` are the sampling controller's. `dagger`:
+  the sampler labels every tick while the network drives a share of the
+  time (`mpc.dagger_beta`), to record the states the network gets into.
 
 ## Sign conventions for outputs
 
