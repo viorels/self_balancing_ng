@@ -12,6 +12,9 @@ Usage:
                                            [--duration S] [--noise 0|1] [--seed N]
 Flat scenarios:    balance4, balance2, drive4, drive2, transition, push4,
                    push2, flip
+                   shift          (not in `flat`) the stance changed while
+                                  driving at --speed, each way, then just
+                                  after a push at rest, each way; 11 s
 Terrain scenarios: stairs         configured box stairs, hold the top
                    stairs_updown  up, 0.6 m top, and down the other side
                    stairs_down    spawned on the top, drive down
@@ -40,7 +43,8 @@ A flat scenario succeeds when the robot has not fallen, has not run away
 (RAN: more than 1 m further from its start than it was commanded to
 drive) and ends in the drive mode it was left in, by the hub's height
 (MISS otherwise; the flip scenario is exempt).  The transition scenario
-must also stand in 2WD just before it is sent back to 4WD.
+must also stand in 2WD just before it is sent back to 4WD, and shift in
+the stance asked 1.8 s or more after each of its changes.
 Exit code 1 if any run fell, ran away or missed its goal.
 
 Sweep:
@@ -94,6 +98,8 @@ FLAT = ['balance4', 'balance2', 'drive4', 'drive2', 'transition',
         'push4', 'push2', 'flip']
 TERRAIN = ['stairs', 'stairs_updown', 'stairs_down', 'curb',
            'ramp4', 'ramp2', 'rampstairs', 'course', 'random']
+# Flat, and not part of `flat`: changes of stance asked in motion.
+SHIFT = 'shift'
 # Not a test: a random terrain driven with commands, pushes and mode
 # changes drawn from the seed, to record training data on (--record).
 MIXED = 'mixed'
@@ -117,7 +123,7 @@ def setup_terrain(cfg, scenario, height=None, slope=None):
     hold_d    forward distance at which to stop for 2 s (ramps), or None.
     """
     t = cfg.terrain
-    preset = ('flat' if scenario in FLAT else
+    preset = ('flat' if scenario in FLAT + [SHIFT] else
               'ramp' if scenario in ('ramp4', 'ramp2') else
               'random' if scenario == MIXED else scenario)
     try:
@@ -180,6 +186,8 @@ def default_duration(scenario, speed, cfg, base):
         return max(base, 5.0 + 1.3 * dist / v)
     if scenario == MIXED:
         return max(base, 40.0)
+    if scenario == SHIFT:
+        return max(base, 11.0)
     return base
 
 
@@ -275,7 +283,7 @@ def save_record(path, ctrl, cfg, meta):
         commit = ''
     meta = dict(meta, commit=commit, controller=cfg.sim.controller,
                 terrain=dataclasses.asdict(cfg.terrain),
-                u_max=[float(v) for v in ctrl.u_max])
+                u_max=[float(v) for v in ctrl.label_max])
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     np.savez_compressed(path, meta=json.dumps(meta),
                         profile=np.array(terrain_profile(cfg), float),
@@ -337,6 +345,17 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
                    (3.5, lambda t: set_v(0.3)),
                    (5.0, lambda t: set_v(0.0)),
                    (6.0, lambda t: robot.toggle_drive_mode())]
+    elif scenario == SHIFT:
+        # The stance changed while driving, each way, and while the body
+        # still leans from a push, each way.
+        events += [(1.0, lambda t: set_v(speed)),
+                   (2.0, lambda t: robot.toggle_drive_mode()),
+                   (4.0, lambda t: robot.toggle_drive_mode()),
+                   (5.5, lambda t: set_v(0.0)),
+                   (6.5, do_push(1.0)),
+                   (6.65, lambda t: robot.toggle_drive_mode()),
+                   (8.5, do_push(-1.0)),
+                   (8.65, lambda t: robot.toggle_drive_mode())]
     elif scenario == 'push4':
         events += [(1.0, do_push(1.5)), (3.0, do_push(-1.5)), (5.0, do_push(2.5))]
     elif scenario == 'push2':
@@ -366,6 +385,12 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
     mid_stance = None
     if scenario == 'transition':
         events.insert(3, (5.9, lambda t: mid.append(stance_now())))
+    if scenario == SHIFT:
+        # In the stance asked 1.8 to 1.9 s after each change (2WD, 4WD,
+        # 2WD).
+        events += [(tq, lambda t: mid.append(stance_now()))
+                   for tq in (3.9, 5.9, 8.45)]
+        events.sort(key=lambda e: e[0])
     mid = []
 
     dt = cfg.sim.timestep
@@ -517,12 +542,15 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         reached = reached and stance != '?'
     # On the flat the robot must also end in the mode it was left in (not
     # after the flip scenario, which is there to change wheels).
-    if scenario in FLAT and scenario != 'flip' and not fell:
+    if scenario in FLAT + [SHIFT] and scenario != 'flip' and not fell:
         asked = '4WD' if robot.drive_mode == DriveMode.FOUR_WD else '2WD'
         reached = stance == asked
         if scenario == 'transition':
             mid_stance = mid[0] if mid else '?'
             reached = reached and mid_stance == '2WD'
+        if scenario == SHIFT:
+            mid_stance = '/'.join(mid)
+            reached = reached and mid == ['2WD', '4WD', '2WD']
     result = {
         'scenario': scenario,
         'fell': fell,

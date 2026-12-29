@@ -256,8 +256,11 @@ still reachable:
 4. **Not real time**: 76 ms per plan every 10 ms.
 5. `pos_err` in the runner compares the controller's target (true forward
    position) with wheel odometry: not meaningful for this controller.
-6. The planner is planar. The yaw command works through `SideSync`, but
-   the cost stops making sense once the robot has turned far.
+6. The planner is planar. The yaw command works through `SideSync`.
+   Since 29 December the pitch and the forward speed are read in the
+   robot's own vertical plane, so it balances at any heading; the
+   position is still the one along world -X, so the goal pulls the wrong
+   way once the robot has turned past 90°.
 7. The first plan runs 20 sampling rounds and takes over a second.
 8. `tribot_sim.py --controller sampling` has not been run since the
    viewer option was added (it needs a display); it compiles.
@@ -395,8 +398,8 @@ and `curb` from 2WD, seed 0).
 |---|-------|-------|
 | 1 | Label quality: `tools/label_noise.py` | Built and run on the laptop (one seed) |
 | 2 | iLQG polish: `controllers/ilqg.py`, `mpc.sample_refine=ilqg` | Built; its model checks out against rollouts. With a light continuity term it gives the smoothest labels that still climb, at 4 times the cost; the posture gate is missed and nothing is swept |
-| 3 | Dataset: recorder, `mixed` scenario, `--record` | Rounds 0 and 1 recorded on the pod: 560 runs, 152 minutes of driving. Round 0 has no run that stops on a top tread; round 1 (DAgger) adds them |
-| 4 | Student: inputs, network, `policy` and `dagger` controllers | After one DAgger round: terrain 75/80, flat 30/40 (teacher 78/80, 39/40; round 0 alone 46/80, 30/40). `drive2` and `transition` still fail on every seed |
+| 3 | Dataset: recorder, `mixed` scenario, `--record` | Rounds 0 and 1 on the pod (560 runs, 152 minutes), rounds 2 and 3 on the laptop (99 flat runs, 13 minutes) from the teacher with the heading read right and `sample_w_stance`, rounds 4 and 5 on the laptop (70 flat runs, 10 minutes) from the teacher with `sample_split` |
+| 4 | Student: inputs, network, `policy` and `dagger` controllers | After round 5 (the split teacher), two trainings: `transition` 10/10 both, rising in 0.16 s as the teacher does (2.5 s after round 3); flat 40/40 both; terrain 78/80 and 75/80 (round 3: 73 and 78). A change of stance asked while driving is taken by one of the two and never by the other |
 
 ### Stage 1: the sampler's actions as labels
 
@@ -732,25 +735,394 @@ to 75 minutes). The `stairs` and `rampstairs` sweep was the long one, 91
 minutes on 6 jobs, because of the runs that drove on to the time limit;
 `mixed` took 66 minutes on 22 jobs. Terminated; nothing is left running.
 
+### Rounds 2 and 3: `drive2` and `transition` (29 December, laptop)
+
+Both flat failures of the round 1 student had a cause in the teacher.
+
+**`drive2`: the turn, not the stop.** The scenario turns the robot by
+about 1 rad at 4 to 5 s. `PlannerModel.features` read the body pitch
+from the world-X component of the up axis and the speed from world X, so
+at 1 rad both were 0.54 of their size, for the planner's cost, the
+feedback law and the network's inputs alike. With the turn taken out of
+the scenario both existing networks passed 3/3. The pitch and the
+forward speed are now taken in the robot's own vertical plane (the
+heading is the horizontal direction square to the axle). With that
+alone, no retraining: `drive2` 5/5 with the round 0 and the round 1
+network, flat 35/40.
+
+**`transition`: the teacher put off the change of stance at rest.** From
+round 0's recordings: asked while driving (`mixed`) it rises in 0.41 s
+(median), asked at rest in 4.1 s, when the drive command of the scenario
+arrives, and in three of ten runs not at all. At a resting state staying
+costs 7.1 and the swing 13.9: the swing is at the right height inside
+the 0.8 s horizon, but ends tilted 13° at 0.25 m/s, and the last step
+counts that like a stance still wrong. Two things were needed, both
+behind `mpc.sample_w_stance` (4 here; 0, the default, is the teacher as
+it was) and both only on open floor (no edge within `sample_lead`), so
+that nothing changes where the same candidates climb:
+
+1. The hub height at a rollout's end counts that many times more while
+   the stance is not the one asked.
+2. The swings on offer are one move, anchored when first offered
+   (`PredictiveSampler._anchored`). `_fixed` starts a swing from the hub
+   angle of the moment at every replan, and its wind-up takes half the
+   horizon: a swing started anew every 10 ms never gets past the
+   wind-up. With 1 alone the body leaned back to 30° over 3 s in one
+   seed of six and the cluster did not turn.
+
+The same trap exists the other way: asked down from one pair, the
+teacher with the rise fixed alone stayed up in 4 of 20 runs, balanced
+upright (pitch under 1°, cluster symmetric) on one pair. With both
+directions covered, `transition` with the teacher alone: 12/12 (seeds 0
+to 11) and 14/14 (the recording). Over the 26 runs it is up 0.43 s
+after it is asked (median; 0.22 to 2.28 s, two over 1 s) and down in
+0.53 s (0.21 to 1.79 s), every time.
+
+Tried and dropped: the swing offered once per horizon instead of
+anchored (4/6); a scripted swing under the feedback law alone (none of
+96 hub profiles is still on one pair 2 s later: the sampler has to stay
+in the loop).
+
+A side observation for open problem 1: while 4WD is asked the support of
+the balance term reaches both ways, the feedback adds no drive torque,
+and the sampler holds the robot on one pair at under 1° of pitch. The
+9° tilt of the 2WD stance comes with the balance feedback.
+
+**Data**, all with `mpc.sample_w_stance=4`, 0.15 simulated seconds per
+second on the laptop's 7 jobs:
+
+| Round | Recorded | Runs | Result |
+|---|---|---|---|
+| 2 (rise fixed only) | `transition`, teacher alone, seeds 300 to 319 | 20 | 16/20, four stayed on one pair |
+| 2 | `transition`, `drive2`, `drive4`, round 1 network driving half, seeds 320 to 334 | 45 | 10/15, 15/15, 15/15 |
+| 3 (both directions) | `transition`, teacher alone, seeds 400 to 413 | 14 | 14/14 |
+| 3 | `transition`, round 2 network driving half, seeds 420 to 439 | 20 | 18/20 |
+
+79,200 actions, 13 minutes of driving, 27 MB; 54 and 30 minutes to
+record.
+
+**Rows left out of the earlier rounds** (`tools/train_policy.py
+--legacy data/r0 data/r1 --waiting data/r2`): 16,870 where the robot had
+turned more than 0.1 rad (the labels answer a misread state) and 45,118
+where it was on open floor, not in the stance asked and not in it 0.8 s
+later (the labels say "stay"). Of round 2 only the second kind. 927,251
+actions are left.
+
+**The students.** A network's five seeds mostly repeat one outcome (a
+miss is usually the same miss five times), so two networks were trained
+on the same data (`--seed 0` and `1`, which also changes the runs held
+out), and round 1's data was trained a second time for comparison. All
+on the current code:
+
+| Network | Flat | Terrain | Not 5/5 |
+|---|---|---|---|
+| Round 1, seed 0 | 35/40 | 76/80 | `transition` 0/5; `rampstairs` 2WD 2/5, `stairs_updown` 4WD 4/5 |
+| Round 1, seed 1 | 35/40 | 76/80 | `transition` 0/5; four scenarios at 4/5 |
+| Round 2, seed 0 | 35/40 | 73/80 | `transition` 0/5 (rises, does not come down) |
+| Round 3, seed 0 (`policy_r3.npz`) | 39/40 | 73/80 | `transition` 4/5; `rampstairs` 2WD 0/5, `stairs` 2WD 3/5 |
+| Round 3, seed 1 (`policy_r3_s1.npz`) | 40/40 | 78/80 | `stairs_down` 4WD and `random` 4WD 4/5 (a fall each) |
+| Teacher (defaults, 28 December) | 39/40 | 78/80 | |
+
+What it says:
+
+- **The flat gain is real**: `transition` 0/10 over two trainings before,
+  9/10 after; `drive2` 10/10 (0/5 before the heading was read right).
+- **On terrain nothing can be claimed either way**: two trainings of the
+  same data differ by 5 runs (73 and 78), more than any two rounds.
+  `rampstairs` from 2WD is where it shows (0/5 and 5/5): the network
+  reaches the 0.8 m top resting on two pairs with one asked, stops where
+  a robot on one pair should, 10 cm short of the far edge, and its front
+  pair is then over the edge. No fall in either round 3 network's
+  failures on it.
+- `policy_r3_s1.npz` matches the teacher's table. It was picked from two
+  on the same seeds it is scored on, so the table flatters it.
+
+**The teacher's own sweeps with `sample_w_stance=4`** (standard seeds 0
+to 4, 0.4 m/s, laptop, 7 jobs; logs in `data/teacher_stance/`):
+
+| | Flat | Terrain | What fails |
+|---|---|---|---|
+| Teacher, `sample_w_stance=4` (29 December) | 40/40, no falls | 79/80, one fall | `stairs_updown` from 4WD, seed 3: falls at 5.2 s, 1.9 m in |
+| Teacher, defaults (28 December, pod) | 39/40, no falls | 78/80, two falls | `drive2` once (ends tilted); `stairs_down` from 4WD and `course` from 2WD, a fall each |
+
+Every flat scenario is 5/5, and so is every terrain row but the one
+named. Peak / RMS pitch on flat: `transition` 20° / 9.4° (16° / 6.0°
+before; more of the run on one pair would do that, since it rises
+sooner, but the cause was not checked), `drive2` 20° / 11° (19° / 8.9°),
+`balance2` 14° / 10° (12° / 9.2°), the 4WD scenarios as before
+(`balance4` 3.7° / 1.1°, `drive4` 11° / 2.4°).
+
+What this does and does not show:
+
+- The option loses nothing on the standard sweeps. One run more on each
+  is not a gain: one run of 40 or 80 is inside what a different machine
+  gives, and the failing runs are different ones each time.
+- The two rows are not the same code apart from the option. The 29
+  December teacher also reads pitch and speed in the robot's own plane,
+  and ran on the laptop.
+- The option's measured gain is the delay, not the sweep total: at rest
+  in `transition` the rise took a median 4.1 s and three runs of ten
+  never rose; with the option, 26 runs of 26 change stance, median
+  0.43 s up and 0.53 s down. The standard `transition` check passed
+  before as well (5/5), because it gives the teacher long enough.
+- The flat sweep took 36 minutes and the terrain sweep 131 minutes on
+  the laptop.
+
+**How the student changes stance** (`transition`, seeds 0 to 9, the
+`policy` controller recorded with `--record`; asked to rise at 1.0 s,
+drive command at 3.5 s, asked down at 6.0 s):
+
+| | Rises after | Never rises | Comes down after | Passes |
+|---|---|---|---|---|
+| Teacher, `sample_w_stance=4` | 0.43 s (median of 26) | 0 of 26 | 0.53 s | 26/26 |
+| `policy_r3_s1.npz` | 2.5 s (1.1 to 3.0) | 1 of 10 | 0.45 s | 9/10 |
+| `policy_r3.npz` | 2.4 s (2.0 to 4.3) | 2 of 10 | 0.53 s | 8/10 |
+| `policy_r1.npz` | 4.4 s, after the drive command | 0 of 10 | never | 0/10 |
+
+The student has the descent, as quick as the teacher's. It has the rise
+only in part: it rises before the drive command, which round 1's network
+did not, but not in the teacher's one swing. For 0.5 to 2 s after it is
+asked its torques stay near zero, then it rocks on two pairs (pitch to
+27° one way and 26° the other) and comes up on the second or third
+sway; one or two runs of ten rock and stay down. Not checked why. Two
+candidates: from rest the teacher itself starts the swing after 0.2 to
+2.3 s, so the labels at the resting state are still mixed; and the
+anchored swing is a timed move (wind back, then forward), while the
+network sees the state only, with no input that says how long ago it
+was asked.
+
+### Round 4: a change of stance without leaning (29 December, laptop)
+
+Two things the user said after rounds 2 and 3, which this round follows:
+
+- The stance asked (raised on one wheel pair, lowered on two) is a
+  **recommendation, not a request to obey at once**, and it is not to
+  change what the robot does where it is better not to obey. So
+  `sample_w_stance` stays 0 by default, and nothing here forces a change.
+- There is **another way to rise: turn the two triplets opposite ways**.
+  More elegant when the robot is straight; the lean (the swing) is the
+  better move when it is already tilted.
+
+**Why the sampler never tried it.** It could not. The planner had one
+hub torque for both sides, and `SideSync` held the two hubs at the same
+angle. The only move that changes stance it could express was the swing.
+
+**The move, by script** (`diag/split.py` in the scratchpad: the hub
+difference ramped by a PD, the drive torque the `Servo`'s balance law,
+no planner). From rest on two pairs, each hub turned 60 degrees, opposite
+ways:
+
+| Ramp | On one pair after | Peak pitch, roll |
+|---|---|---|
+| 0.3 s | 0.19 s | 0.0°, 0.0° |
+| 0.5 s | 0.32 s | 0.0°, 0.0° |
+
+It does not travel (under 1 mm) and does not turn (yaw within 0.4°). The
+same ramp again brings it down. Pushed in the middle of the rise (0.5 to
+1.5 N s on the body) it leans 1.1° to 3.4°, rolls up to 0.3° and stands
+on one pair afterwards. The hub torques' reactions on the body cancel,
+which is why nothing leans; lifting takes about 2.3 N m a side.
+
+One thing it needs: a low rate gain on the hub difference. Standing on
+one pair the two clusters turn against each other with only their own
+inertia, and with torques held 10 ms a gain of 1.0 N m s/rad (what the
+hub servo has) makes them chatter at the 5 N m limit; 0.3 and below hold
+still.
+
+**What is built** (`mpc.sample_split`, off by default; with it off the
+sampler is unchanged):
+
+- A third input, a hub torque added on the left and taken on the right,
+  from a PD on half the left/right hub difference (`Servo`). It replaces
+  `SideSync`'s left/right hub correction and also runs inside rollouts.
+- The move is a fixed 0.4 s ramp of that setpoint (`split_ramp`), owned
+  by the controller. The plan does not shape it; **one candidate, the
+  plan itself with the move started now, is rolled out at every replan,
+  and the move starts when that candidate is the cheapest.** Once
+  started it goes to its end.
+- The balance term takes the support in the robot's midplane: the mean
+  of the two sides' spans. Half way through, the left cluster stands on
+  its front wheel and the right on its rear wheel, and the support is
+  the point between them, under the hub.
+- When a move may start is the controller's rule, the same whoever
+  drives (`GoalDrivenController.split_allowed`): the stance is not the
+  one asked (as for the swing), open floor (no edge within
+  `sample_lead`), the robot straight (body pitch and the clusters' angle
+  from a stance both within `sample_split_straight`, 0.2 rad), no move
+  on and the last one ended `sample_split_settle` (0.5 s) ago. Inside
+  those the sampler's cost decides, or the network. The swing stays on
+  offer everywhere.
+- No weight asks for the change. The stance asked acts through the hub
+  height term of the cost, as before.
+
+**The teacher at rest** (`transition`; asked up at 1.0 s, down at 6.0 s):
+
+| Teacher | Rises after | Peak pitch in the rise | Comes down after | Runs |
+|---|---|---|---|---|
+| As it was (round 0's recordings) | 3.4 to 4.2 s; 3 of 10 never | 14° to 20° | 0.56 s | 10 |
+| Swing, `sample_w_stance=4` (round 3's recordings) | 0.42 s (0.23 to 2.28) | 20° (up to 32°) | 0.56 s | 34 |
+| Split on offer, no weight (round 4's recordings) | 0.16 s (0.16 to 0.17) | 1° (up to 2°) | 0.28 s (0.24 to 0.33), 4° of pitch | 20 |
+
+Every change of stance in those runs was a split move. The whole run's
+RMS pitch is 4.6° (9.4° with the forced swing, 6.0° as it was).
+
+**The teacher in motion** (new scenario `shift`: at 0.4 m/s asked up,
+then down; at rest pushed by 1 N s and asked up 0.15 s later, then
+pushed the other way and asked down; it must be in the stance asked
+1.8 s after each; seeds 0 to 6):
+
+| Teacher | Passes | Falls | Peak / RMS pitch | Asked up while driving | Asked down after a push |
+|---|---|---|---|---|---|
+| As it was | 0/7 | 0 | 12° / 2.7° | never rises (0 of 7) | never got up |
+| Swing, `sample_w_stance=4` | 7/7 | 0 | 22° / 8.0° | 0.49 to 0.64 s, 18° of lean | 0.4 to 0.5 s, 12° |
+| Split, no weight, offered in any posture (first version) | 3/7 | 1 | 33° / 5.8° | 3 of 7, in 0.4 to 1.0 s, 5° | at once, body left leaning 29° to 36° |
+| Split, no weight, offered only when straight | 4/7 | 0 | 19° / 3.8° | 4 of 7, in 0.2 to 0.4 s, 5° | by tipping onto the second pair, 14° to 20° (the push's own) |
+
+What the two tables say:
+
+- **At rest and straight the split is the better move by far**: three
+  times quicker than the forced swing, with a degree of pitch instead of
+  twenty, and it is taken without any weight because it costs nothing.
+- **Driving at 0.4 m/s the stance asked is often not taken** without a
+  weight (3 of 7 runs do not rise within 2 s; the teacher as it was
+  never does). That is the recommendation being weighed: on one pair at
+  speed the capture point is ahead of the support, which the balance
+  term charges, and staying on two pairs is cheaper. Whether that is the
+  behaviour wanted is the user's call; `sample_w_stance` is the knob
+  that makes it insist, and it works with the split too (not measured
+  together).
+- **The user's rule for when to use which holds.** A split move keeps
+  whatever lean there is. Started 0.15 s after a push, with the clusters
+  turned 30° by the recovery, it set the robot down with the body
+  leaning 30° (and one run of 7 fell, then one of 4 in a later version).
+  Offered only when straight, those cases go to the other moves and the
+  peak pitch of the scenario drops from 33° to 19°.
+- Asked down while driving, it is the swing that is taken (0.8 s, 11°).
+
+**Four things that went wrong on the way**, three of them about labels
+for the student:
+
+1. Offered both ways (the difference growing or shrinking, mirror
+   images), the sampler took either at random: 14 and 17 of 31 moves. A
+   network averages those to nothing. Now one way only.
+2. The first version had the move as a third setpoint in the plan's
+   spline, and the network's third output was the torque. At rest that
+   torque grows with time since the move began while the inputs stay
+   the same, so the label for "at rest, asked up" was a spread of
+   values; the network gave their mean, less than it takes to lift, and
+   never rose (one training), or rose only once the robot drove (the
+   other, 4.3 s). Now the ramp is the controller's and the third label
+   is 1 or 0: a split move is on or wanted, or not.
+3. That label was first 1 to the end of the move. Its last rows look
+   like the stance just reached, and the network started one move after
+   another (the hub difference ran to 386° in 2.5 s) and fell. Now it is
+   1 only until the hub is within 1.5 cm of the height asked.
+4. The move in any posture (above). And a network trained after that
+   started a second move 0.05 s after coming down, the body still
+   tilted 17°: so the rules for starting are now enforced by the
+   controller for the network too, with a settling time.
+
+**Data** (`mpc.sample_split=true`, nothing else set, laptop, 7 jobs):
+
+| Round | Runs | Seeds | Rows | Who drove | Result |
+|---|---|---|---|---|---|
+| 4 | `transition` 20, `shift` 10 | 100 to 119, 100 to 109 | 27,000 (1,489 with the split label on) | teacher | 20/20; 4/10, no falls (6 do not rise while driving) |
+| 5 | `transition` 20, `shift` 10, `drive2` 5, `push2` 5 | 200 up | 34,777 (2,065) | `policy_r4_s0.npz` half the time | 20/20; 3/10, one fall; 5/5; 5/5 |
+
+Round 4 took 31 minutes and round 5 38. (Round 4 was recorded with
+the third label still on to the end of each move and relabelled in
+place; recorded again with the code as it is, the label comes out
+right by itself. The settling time was added after both rounds.) Rounds 0 to 3 are trained on
+too, brought along by `tools/train_policy.py` (inputs built again from
+the recorded states, third label 0), with every row of a change of
+stance still to come on open floor left out (`--pending`: 70,488 rows):
+there the old teachers waited or swung, and this one does neither.
+Rows with the split label on count 20 times in the loss (`--boost`).
+
+**The student** (two trainings of each round's data; `transition` and
+`shift` seeds 0 to 9, standard sweeps seeds 0 to 4; logs in
+`data/split_explore/student/`):
+
+| Network | `transition` | Rises after, pitch | Comes down after, pitch | `shift` | Flat | Terrain |
+|---|---|---|---|---|---|---|
+| Teacher (round 4's recordings) | 20/20 | 0.16 s, 1° | 0.28 s, 4° | 4/10, no falls | 40/40 | 80/80 |
+| Round 4, seed 0 | 10/10 | 0.16 s, 9° | 0.33 s, 14° | 0/10, no falls | 40/40 | 79/80 |
+| Round 4, seed 1 | 10/10 | 0.16 s, 9° | 0.38 s, 13° | 0/10, no falls | 40/40 | 75/80 |
+| Round 5, seed 0 (`policy_r5_s0.npz`) | 10/10 | 0.16 s, 0° | 0.28 s, 19° | 10/10 | 40/40 | 78/80 |
+| Round 5, seed 1 (`policy_r5_s1.npz`) | 10/10 | 0.16 s, 1° | 0.28 s, 4° | 0/10, no falls | 40/40 | 75/80 |
+| Round 3, seed 1 (the swing, for comparison) | 9/10 | 2.5 s, rocking to 27° | 0.45 s | not run | 40/40 | 78/80 |
+
+- **The student has the move.** All four networks rise by the split in
+  every run, as fast as the teacher, and come down by it. Round 3's best
+  network took 2.5 s to rise, rocking, and stayed down in one run of
+  ten.
+- **One round of behaviour cloning was enough for the move itself**;
+  the DAgger round took the pitch out of the rise (9° to 0°). Coming
+  down, one training of round 5 leans 19° and the other 4°.
+- **`shift` is all or nothing per network**: every failure is a rise not
+  taken while driving at 0.4 m/s (no network falls). The teacher takes
+  it in about half the runs, so the label there is close to a coin
+  toss, and a network lands on one side: round 5 seed 0 always rises
+  (in 0.16 s), the other three never do. Which of the two is wanted is
+  the question under "the teacher in motion" above.
+- **Flat is 40/40 for all four.** Standing on one pair the round 5
+  networks hold 0.4° RMS pitch in `balance2` (round 4: 9.1°).
+- **Terrain is where it was**: 75 to 79 of 80, the same spread between
+  two trainings as before (73 and 78 in round 3). Seed 1 of round 5
+  fails `stairs` from 4WD (1/5) and seed 1 of round 4 loses five runs
+  on four scenarios; the two seed 0 networks lose one and two.
+- **The teacher's flat sweep with the option on is 40/40**, and on one
+  wheel pair it now stands upright. Peak / RMS pitch, with
+  `sample_w_stance=4` and no split in brackets: `balance2` 1.7° / 0.3°
+  (14.0° / 10.0°), `drive2` 15° / 5.1° (20° / 11°), `push2` 11° / 3.0°
+  (14° / 9.8°), `flip` 12° / 2.6° (17° / 9.9°), `transition` 15° / 4.4°
+  (20° / 9.4°); the 4WD scenarios are the same to the digit (`balance4`
+  3.7° / 1.1°, `drive4` 10.8° / 2.4°, `push4` 11.2° / 2.8°). The sampler
+  standing tilted about 9° on one pair was a known flaw (open problems);
+  why this option removes it was not checked. What differs in 2WD with
+  it on: the left/right hub PD also runs inside the rollouts, and with
+  other gains (20 and 0.3 against 12 and 0.6). The round 5 networks
+  have it from the round 5 recordings (`balance2` 0.4°).
+- **The teacher's terrain sweep with the option on is 80/80** (78/80
+  with the defaults on 28 December, 79/80 with `sample_w_stance=4`; at
+  five seeds a row that is "not worse", not a measured gain). The
+  2WD rows drive more upright, as on flat. RMS pitch, with
+  `sample_w_stance=4` and no split in brackets: `curb` 6.8° (9.4°),
+  `stairs_updown` 8.9° (10.0°), `stairs_down` 5.5° (9.3°), `ramp2` 5.2°
+  (9.6°), `rampstairs` 7.6° (10.4°), `stairs` 7.4° (12.8°), `course`
+  7.4° (10.1°), `random` 6.2° (9.7°). The 4WD rows are within 2° either
+  way, except `stairs` (8.0° against 11.3°). Logs in
+  `data/split_explore/teacher/`.
+- Under the rules of the controller the network cannot start a move the
+  teacher could not; before they were enforced, round 5 seed 0 failed
+  `transition` 0/10 by rising again right after coming down.
+
 ### What is next
 
-Not decided. What round 1 points at, in order:
+Not decided. In order of what the rounds point at:
 
-1. **The stance changes** (`transition`, `drive2`'s stop). First find
-   out on the laptop why the teacher rises late and why its labels let
-   the triplets creep at rest in 2WD: `tools/label_noise.py` on those
-   two scenarios, and the teacher alone on `transition` with `-v`. A
-   teacher fix (cost on the stance asked) goes before more data.
-2. **How far the student holds outside the nominal case**: the rows of
-   the teacher's table for other curb heights, speeds, body mass and
-   friction, and `stairs` / `rampstairs` at other riser heights
-   (`--height`). Laptop, minutes.
-3. A second DAgger round with the round 1 network, once 1 has changed
-   the teacher or shown it need not change. For `rampstairs` cap the run
-   once it is past the top, so the pod does not record floor driving.
-4. The teacher's falls in the data, and the smoother teachers (polish
-   with continuity `w_du` 2): only if 1 to 3 leave the risers as the
-   limit.
+0. **Decisions for the user after round 4.** `sample_w_stance` does not
+   become the default (the stance asked is a recommendation). Open:
+   whether `sample_split` becomes the default (the teacher's standard
+   sweeps with it are in the round 4 part); and what the robot should
+   do when asked to change stance while driving, where the teacher now
+   obeys about half the time and each network always or never.
+1. **Compare networks over training seeds, not run seeds.** Three to
+   five trainings per data set, and the standard sweeps with more
+   terrain seeds for `random` (the only scenario whose seed changes the
+   terrain). Laptop, minutes each.
+2. **The top of the stairs from 2WD** (`rampstairs`, `stairs`): the
+   stance rule could hold on a top as well (it is "open floor" only
+   0.4 m from every edge), or the goal could stop where the stance the
+   robot is in needs it to.
+3. **Outside the nominal case**: other curb heights, speeds, body mass
+   and friction, `stairs` / `rampstairs` at other riser heights
+   (`--height`), and turning while driving.
+4. A DAgger round on `mixed` with the teacher of round 4 (pod), which
+   would also replace the rows left out of rounds 0 to 3 and show the
+   split teacher on terrain with mode changes.
+5. The teacher's falls in the data, and the smoother teachers (polish
+   with continuity `w_du` 2): only if the risers remain the limit.
 
 ### If `data/` is lost
 
@@ -765,7 +1137,12 @@ guaranteed to: training was not checked to give the same weights twice,
 and a slightly different round 0 network drives into other states.
 Expect an equivalent student, not the same file. Keeping copies of the
 two `.npz` networks avoids all of it for running the student; keeping
-`data/r0` and `data/r1` avoids the pod.
+`data/r0` and `data/r1` avoids the pod. Rounds 2 and 3 are recorded on
+the laptop (54 and 30 minutes), each with the network of the round
+before driving, then the final training (15 minutes). Rounds 4 and 5
+(the split) are recorded on the laptop too (31 and 38 minutes), round 5
+with a round 4 network driving, and each trained twice (20 minutes for
+the two side by side).
 
 Commands:
 
@@ -797,3 +1174,38 @@ Commands:
         --seeds 200-219 --speeds 0.4 --jobs 3 --record data/r1 \
         --set mpc.policy_path=data/policy_r0.npz --set mpc.dagger_beta=0.5
     .venv/bin/python tools/train_policy.py data/r0 data/r1 --out data/policy_r1.npz
+    # rounds 2 and 3 (laptop; with W = --set mpc.sample_w_stance=4 --speeds 0.4 --sweep)
+    .venv/bin/python tools/run_headless.py transition --controller sampling $W \
+        --seeds 300-319 --record data/r2
+    .venv/bin/python tools/run_headless.py transition drive2 drive4 --controller dagger $W \
+        --seeds 320-334 --record data/r2 \
+        --set mpc.policy_path=data/policy_r1.npz --set mpc.dagger_beta=0.5
+    .venv/bin/python tools/train_policy.py data/r0 data/r1 data/r2 \
+        --legacy data/r0 data/r1 --out data/policy_r2.npz
+    .venv/bin/python tools/run_headless.py transition --controller sampling $W \
+        --seeds 400-413 --record data/r3
+    .venv/bin/python tools/run_headless.py transition --controller dagger $W \
+        --seeds 420-439 --record data/r3 \
+        --set mpc.policy_path=data/policy_r2.npz --set mpc.dagger_beta=0.5
+    .venv/bin/python tools/train_policy.py data/r0 data/r1 data/r2 data/r3 \
+        --legacy data/r0 data/r1 --waiting data/r2 --out data/policy_r3.npz   # and --seed 1
+    # rounds 4 and 5: the split (laptop; with S = --set mpc.sample_split=true --speeds 0.4 --sweep)
+    .venv/bin/python tools/run_headless.py transition --controller sampling $S \
+        --seeds 100-119 --record data/r4
+    .venv/bin/python tools/run_headless.py shift --controller sampling $S \
+        --seeds 100-109 --record data/r4
+    .venv/bin/python tools/train_policy.py data/r0 data/r1 data/r2 data/r3 data/r4 \
+        --legacy data/r0 data/r1 --pending data/r0 data/r1 data/r2 data/r3 \
+        --seed 0 --out data/policy_r4_s0.npz                                  # and --seed 1
+    # round 5, with D = --controller dagger $S --set mpc.dagger_beta=0.5
+    #                   --set mpc.policy_path=data/policy_r4_s0.npz --record data/r5
+    .venv/bin/python tools/run_headless.py transition $D --seeds 200-219
+    .venv/bin/python tools/run_headless.py shift $D --seeds 200-209
+    .venv/bin/python tools/run_headless.py drive2 push2 $D --seeds 200-204
+    .venv/bin/python tools/train_policy.py data/r0 data/r1 data/r2 data/r3 data/r4 data/r5 \
+        --legacy data/r0 data/r1 --pending data/r0 data/r1 data/r2 data/r3 \
+        --seed 0 --out data/policy_r5_s0.npz                                  # and --seed 1
+    # a split network runs with no option set: the weights' file says which kind it is
+    .venv/bin/python tools/run_headless.py transition shift --controller policy --sweep \
+        --seeds 0-9 --speeds 0.4 --set mpc.policy_path=data/policy_r5_s0.npz
+    .venv/bin/python tribot_sim.py --terrain flat --controller policy --policy data/policy_r5_s0.npz

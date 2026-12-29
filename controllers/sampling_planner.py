@@ -28,7 +28,12 @@ step.)
 
 The planner commands both sides equally; SideSync adds the controller's
 yaw and left/right hub corrections on top, without which the two clusters
-drift apart within a few seconds.
+drift apart within a few seconds.  With `mpc.sample_split` there is a
+third input, u_s, a hub torque added on the left and taken on the right,
+with which the two clusters can be turned opposite ways: a change of
+stance that does not lean the body (`split_ramp`, PlannerModel.balance).
+The move itself is a fixed ramp; the planner decides when it starts
+(PredictiveSampler.plan).
 
 What this version assumes (it is an upper bound, not yet a controller for
 a real robot): the planner starts every rollout from the simulator's true
@@ -56,7 +61,29 @@ from terrain import build_scene_xml, terrain_profile
 
 from .mpc_plant import PITCH_SIGN
 
-NU = 2
+NU = 2              # inputs without `mpc.sample_split` (PlannerModel.nu)
+SPLIT_STEP = math.pi / 3.0   # rad of half the left/right hub difference
+                             # between two stances (each hub 60 deg)
+
+
+def split_ramp(t, rest: float, t0, period: float):
+    """
+    The setpoint of half the left/right hub difference at times t: `rest`
+    (a multiple of SPLIT_STEP) while no move is on (`t0` None), else a
+    ramp from it to the next multiple above, started at t0 and `period`
+    long.
+
+    This is the move that changes stance by turning the two clusters
+    opposite ways, each by 60 deg: the hub torques' reactions on the body
+    cancel, so the body does not lean, and the robot rises or comes down
+    where it stands.  The two clusters then differ by 120 deg more, which
+    is the same stance.  It goes one way only (the other is its mirror
+    image) and, once started, to its end.
+    """
+    t = np.asarray(t, float)
+    if t0 is None:
+        return np.full(t.shape, rest)
+    return rest + SPLIT_STEP * np.clip((t - t0) / period, 0.0, 1.0)
 
 
 # ============================================================================
@@ -91,18 +118,26 @@ class PlannerModel:
         self.i_quat = q0 + 3
         self.i_phi = [q0 + int(m.jnt_qposadr[j]) for j in trip]
         self.i_vx = v0 + 0
+        self.i_vy = v0 + 1
         self.i_wy = v0 + 4                  # body-frame pitch rate
         self.i_phid = [v0 + int(m.jnt_dofadr[j]) for j in trip]
         # Inputs to actuators, as robot.py applies them: each side's hub
         # motor gets half the hub torque less the reaction of its drive
         # motor, each of the three belt-coupled wheels a third of the
-        # drive torque (the simulator's signs).
-        self.B = np.zeros((m.nu, NU))
+        # drive torque (the simulator's signs).  With `sample_split` a
+        # third input is added to the left hub motor and taken from the
+        # right one.
+        self.split = bool(config.mpc.sample_split)
+        self.nu = NU + 1 if self.split else NU
+        self.B = np.zeros((m.nu, self.nu))
         for name in ('motor_l_triplet', 'motor_r_triplet'):
-            self.B[act(name)] = [-0.5, 0.5]
+            self.B[act(name), :NU] = [-0.5, 0.5]
         for side in 'lr':
             for k in (1, 2, 3):
-                self.B[act(f'motor_{side}_wheel_{k}')] = [-0.5 / 3.0, 0.0]
+                self.B[act(f'motor_{side}_wheel_{k}'), :NU] = [-0.5 / 3.0, 0.0]
+        if self.split:
+            self.B[act('motor_l_triplet'), NU] = 1.0
+            self.B[act('motor_r_triplet'), NU] = -1.0
 
         def body(name):
             return mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, name)
@@ -138,7 +173,7 @@ class PlannerModel:
         ).reshape(-1, 2)
 
     def controls(self, u):
-        """Actuator controls (..., nu) for inputs u (..., 2)."""
+        """Actuator controls for inputs u (..., self.nu)."""
         return np.asarray(u) @ self.B.T
 
     def features(self, states):
@@ -146,21 +181,39 @@ class PlannerModel:
         Planar quantities from full physics states (..., nstate):
         d (hub forward position), z (hub height), theta, c, phi (the hub
         joint angle, c + theta) and the rates d_dot, theta_dot, c_dot,
-        phi_dot.
+        phi_dot; psi, half the difference of the left and right hub
+        angles, and psi_dot.  phi and c are the mean of the two sides: the
+        left cluster is at c + psi, the right one at c - psi.
+
+        The pitch and the forward speed are taken in the robot's own
+        vertical plane, whichever way it has turned: read along world -X
+        they shrink with the cosine of the heading, and a robot turned by
+        1 rad balanced on a pitch read at half its size.  The position d
+        stays the one along the driving line (world -X), where the
+        terrain and the goal are.
         """
         s = np.asarray(states)
         w, x, y, zq = (s[..., self.i_quat + k] for k in range(4))
-        # Body up-axis in the world; forward is world -X.
+        # The heading: horizontal and square to the axle (the body's Y
+        # axis), so it holds at any pitch.  Not turned, it is world -X.
+        ax, ay = 2.0 * (x * y - w * zq), 1.0 - 2.0 * (x * x + zq * zq)
+        n = np.maximum(np.hypot(ax, ay), 1e-12)
+        hx, hy = -ay / n, ax / n
+        # Body up-axis in the world.
         up_x = 2.0 * (x * zq + w * y)
+        up_y = 2.0 * (y * zq - w * x)
         up_z = 1.0 - 2.0 * (x * x + y * y)
-        theta = np.arctan2(-up_x, up_z)
+        theta = np.arctan2(up_x * hx + up_y * hy, up_z)
         phi = 0.5 * (s[..., self.i_phi[0]] + s[..., self.i_phi[1]])
         theta_dot = PITCH_SIGN * s[..., self.i_wy]
         phi_dot = 0.5 * (s[..., self.i_phid[0]] + s[..., self.i_phid[1]])
+        d_dot = s[..., self.i_vx] * hx + s[..., self.i_vy] * hy
+        psi = 0.5 * (s[..., self.i_phi[0]] - s[..., self.i_phi[1]])
+        psi_dot = 0.5 * (s[..., self.i_phid[0]] - s[..., self.i_phid[1]])
         return dict(d=-s[..., self.i_x], z=s[..., self.i_z], theta=theta,
-                    c=phi - theta, d_dot=-s[..., self.i_vx],
+                    c=phi - theta, d_dot=d_dot,
                     theta_dot=theta_dot, c_dot=phi_dot - theta_dot,
-                    phi=phi, phi_dot=phi_dot)
+                    phi=phi, phi_dot=phi_dot, psi=psi, psi_dot=psi_dot)
 
     def ground(self, d):
         """Ground height under forward positions d (terrain.profile_height,
@@ -214,14 +267,38 @@ class PlannerModel:
         support also counts the wheel that would land next, the lowest
         one off the ground: a robot on one pair is then not held there,
         and tipping onto the second pair costs nothing.
+
+        With `sample_split` the two clusters may stand differently, and
+        the support is the one in the robot's midplane, where its centre
+        of mass is: the mean of the two sides' spans (the slice at the
+        middle of the area between the wheels on the ground).  Half way
+        through a change of stance by turning the clusters opposite ways
+        the left one stands on its front wheel and the right one on its
+        rear wheel, and the support is the point between them, under the
+        hub.  `wheels` are then the left cluster's.
         """
         th, c = f['theta'], f['c']
-        # Body frame to world: a rotation by -theta about the axle; cluster
-        # frame to world: by c.  Forward is world -X.
+        # Body frame to world: a rotation by -theta about the axle.
+        # Forward is world -X.
         ox, oz = self.com_xz
         com = f['d'] - (ox * np.cos(th) - oz * np.sin(th))
         com_up = ox * np.sin(th) + oz * np.cos(th)
         com_dot = f['d_dot'] + com_up * f['theta_dot']
+        if self.split:
+            wheels, lo, hi = self._span(f, c + f['psi'], rest4)
+            _, lo_r, hi_r = self._span(f, c - f['psi'], rest4)
+            lo, hi = 0.5 * (lo + lo_r), 0.5 * (hi + hi_r)
+        else:
+            wheels, lo, hi = self._span(f, c, rest4)
+        cap = com + fall_time * com_dot
+        off = cap - np.clip(cap, lo, hi)
+        return dict(com=com, com_dot=com_dot, wheels=wheels,
+                    lo=lo, hi=hi, off=off)
+
+    def _span(self, f, c, rest4: bool):
+        """Wheel centres (..., 3, 2) of a cluster turned by c (cluster
+        frame to world), and the span lo, hi of the points where its
+        wheels touch the ground (`balance`)."""
         wx, wz = self.wheel_xz[:, 0], self.wheel_xz[:, 1]
         cc, sc = np.cos(c)[..., None], np.sin(c)[..., None]
         wd = f['d'][..., None] - (wx * cc + wz * sc)
@@ -244,16 +321,14 @@ class PlannerModel:
             touch = touch | (up <= up.min(axis=-1, keepdims=True))
         lo = np.where(touch, px, np.inf).min(axis=-1)
         hi = np.where(touch, px, -np.inf).max(axis=-1)
-        cap = com + fall_time * com_dot
-        off = cap - np.clip(cap, lo, hi)
-        return dict(com=com, com_dot=com_dot, wheels=np.stack([wd, wh], -1),
-                    lo=lo, hi=hi, off=off)
+        return np.stack([wd, wh], -1), lo, hi
 
 
 def torque_limits(config):
     """Largest inputs [u_d, u_t] a planner may ask for: both sides'
     torque, less what is kept for the yaw loop and the left/right hub
-    correction (SideSync)."""
+    correction (SideSync).  (The third input of `sample_split`, u_s, is
+    not planned: Servo gives it, within one side's hub torque.)"""
     m = config.mpc
     return np.array([2.0 * config.motor.max_torque * (1.0 - m.yaw_reserve),
                      2.0 * m.triplet_torque_max * (1.0 - m.leg_reserve)])
@@ -342,9 +417,14 @@ class SampledCost:
         self.w_vel = m.sample_w_vel
         self.w_spin = m.sample_w_spin
         self.goal_com = m.sample_goal_com
-        self.w_u = np.array(m.sample_w_u)
+        self.w_u = np.array(list(m.sample_w_u)
+                            + ([m.sample_w_u_split] if pm.split else []))
         self.w_du = m.sample_w_du
         self.w_terminal = 0.0          # DriveCost sets it
+        self.w_stance = 0.0            # extra weight of the hub height at a
+                                       # rollout's end (the sampling
+                                       # controller sets it while a change
+                                       # of stance is pending on open floor)
         self.tilt_limit = m.sample_tilt_limit
         self.u_prev = None             # torques being applied (the sampling
                                        # controller sets it, if asked to)
@@ -381,8 +461,14 @@ class SampledCost:
         # Where a rollout ends counts once more, `w_terminal` times: the
         # horizon is short, and a plan that ends badly placed is worse
         # than its mean says.
-        return (run.mean(axis=1) + self.w_terminal * run[:, -1] + smooth
-                + 1e3 * fallen)
+        total = run.mean(axis=1) + self.w_terminal * run[:, -1] + smooth
+        if self.w_stance:
+            # A stance still wrong when the rollout ends will go on
+            # costing; the tilt and the speed a change of stance ends with
+            # will not, the feedback takes them out.  Counted alike, a
+            # change of stance from rest costs twice what staying does.
+            total = total + self.w_stance * t['height'][:, -1]
+        return total + 1e3 * fallen
 
 
 class ReachCost(SampledCost):
@@ -559,6 +645,17 @@ class Servo:
                                   outside the support (PlannerModel.balance)
       u_t = kp * (phi_ref - phi) - kd * phi_dot
 
+    and with `sample_split`, where there is a third setpoint psi_ref
+    (half the left/right hub difference, from `split_ramp`),
+
+      u_s = kp_s * (psi_ref - psi) - kd_s * psi_dot
+
+    cut so that neither side's hub torque, u_t / 2 + u_s or u_t / 2 - u_s,
+    passes `triplet_torque_max`.  Its rate gain is low: standing on one
+    wheel pair the two clusters turn against each other with only their
+    own inertia, and with torques held for 10 ms a gain of 1 Nm s/rad
+    makes them chatter at the torque limit (0.3 does not).
+
     The balance term is zero whenever the capture point is over the span
     between the wheels on the ground (resting on two wheel pairs, astride
     a step), and on one wheel pair, where the support is a point, it is
@@ -590,11 +687,14 @@ class Servo:
         self.steps = max(1, int(round(m.sample_fb_period / pm.dt)))
         self.period = self.steps * pm.dt
         self.u_max = np.asarray(u_max, float)
+        self.kp_s = float(m.sample_fb_split_kp)
+        self.kd_s = float(m.sample_fb_split_kd)
+        self.side_max = float(m.triplet_torque_max)
         self.rest4 = False             # the support of PlannerModel.balance
 
     def torques(self, states, a):
-        """Inputs [u_d, u_t] (..., 2) for states (..., nstate) and
-        setpoints a (..., 2)."""
+        """Inputs (..., pm.nu) for states (..., nstate) and setpoints a
+        (..., pm.nu)."""
         f = self.pm.features(states)
         b = self.pm.balance(f, self.fall_time, self.rest4)
         cap = (b['com'] + self.fall_time * (b['com_dot'] - f['d_dot'])
@@ -603,7 +703,18 @@ class Servo:
         u = np.stack([a[..., 0] + self.k_b * off,
                       self.kp * (a[..., 1] - f['phi']) - self.kd * f['phi_dot']],
                      axis=-1)
-        return np.clip(u, -self.u_max, self.u_max)
+        u = np.clip(u, -self.u_max, self.u_max)
+        if not self.pm.split:
+            return u
+        u_s = self.split_torque(f, a[..., 2], u[..., 1])
+        return np.concatenate([u, u_s[..., None]], axis=-1)
+
+    def split_torque(self, f, psi_ref, u_t):
+        """u_s for features f, the setpoint psi_ref and the hub torque
+        u_t it shares each side's motor with."""
+        room = self.side_max - 0.5 * np.abs(u_t)
+        return np.clip(self.kp_s * (psi_ref - f['psi'])
+                       - self.kd_s * f['psi_dot'], -room, room)
 
 
 # ============================================================================
@@ -615,12 +726,17 @@ class PredictiveSampler:
 
     Without `feedback` the plan is the two torques [u_d, u_t] and a
     rollout is open-loop.  With it the plan is the setpoints of Servo and
-    every rollout runs that feedback (`self.servo`)."""
+    every rollout runs that feedback (`self.servo`).  The third setpoint
+    of `sample_split` is not part of the plan: `plan` is given it for the
+    horizon, and with it the one candidate that starts a split move."""
 
     def __init__(self, pm: PlannerModel, config, seed: int | None = None,
                  feedback: bool = False):
         m = config.mpc
         self.pm = pm
+        self.nu = pm.nu
+        if pm.split and not feedback:
+            raise ValueError('mpc.sample_split needs mpc.sample_feedback')
         self.N = int(m.sample_count)
         # Closed-loop rollouts stay meaningful longer than open-loop ones.
         self.horizon = float(m.sample_fb_horizon if feedback
@@ -636,6 +752,10 @@ class PredictiveSampler:
         self.primitives = bool(m.sample_primitives) and feedback
         self.offer = True              # the fixed candidates (the controller
                                        # withdraws them between stance changes)
+        self.anchored = False          # the swings are one move, anchored when
+                                       # first offered (the controller asks
+                                       # for it; see `_anchored`)
+        self._anchor = None            # (time, hub angle) it started from
         self.hub_swing = float(m.sample_prim_hub)
         self.windup = float(m.sample_prim_windup)
         # With the feedback the candidates are drawn at several widths and
@@ -665,11 +785,14 @@ class PredictiveSampler:
 
     def reset(self):
         self.P = np.zeros((self.K, NU))    # knot values of the plan
+        self.want_split = False            # the last plan's best starts a
+                                           # split move
         self.t0 = 0.0                      # time of the plan's first knot
         self.best_cost = float('nan')
         self.last_ms = 0.0
         self.plans = 0
         self.total_ms = 0.0
+        self._anchor = None
 
     def close(self):
         self.pool.close()
@@ -721,7 +844,7 @@ class PredictiveSampler:
         # Closed loop: the feedback acts at the start of every piece, on
         # the state the rollout has reached, and its torques are held.
         states = np.empty((len(a), self.n, pm.nstate))
-        u = np.empty((len(a), self.n, NU))
+        u = np.empty((len(a), self.n, self.nu))
         used = []
         uj = None
         for j in range(0, self.n, self.servo.steps):
@@ -757,6 +880,9 @@ class PredictiveSampler:
                      body over one pair, and the swing then turns the
                      cluster up under it;
           push       the plan with more drive torque, each way.
+
+        (With `sample_split` there is one more, which `plan` adds: the
+        plan itself with a split move started now.)
         """
         phi = float(self.pm.features(state)['phi'])
         out = [np.tile([0.0, phi], (self.K, 1))]
@@ -768,8 +894,44 @@ class PredictiveSampler:
             out.append(self.P + [sgn * 0.3 * self.u_max[0], 0.0])
         return np.array(out)
 
-    def plan(self, t: float, state, cost, iterations: int = 1) -> float:
-        """Replan from `state` at time t; returns the best rollout's cost."""
+    def _anchored(self, t: float, state):
+        """The two swings of `_fixed` as one move each, started when first
+        offered: (2, n) hub setpoints for every step of a rollout from
+        time t, and the same at the knots (2, K).
+
+        `_fixed` starts a swing from the hub angle of the moment at every
+        replan.  Its wind-up takes half the horizon, so a swing started
+        anew every 10 ms never gets past the wind-up: the body leans
+        further and further and the cluster does not turn.  Here the move
+        is fixed when it is first offered and later replans are offered
+        the rest of it, step by step (a 3-knot spline cannot hold a
+        wind-up that is partly done).  When its time is up and the stance
+        is still wrong, it starts again."""
+        if self._anchor is None or t - self._anchor[0] > self.horizon + 0.2:
+            self._anchor = (t, float(self.pm.features(state)['phi']))
+        t0, phi0 = self._anchor
+        when = [0.0, self.tau[1], self.tau[2]]
+
+        def move(tt, sgn):
+            return phi0 + sgn * np.interp(
+                tt, when, [0.0, -self.windup, self.hub_swing])
+        steps = np.array([move(self.t_steps + (t - t0), sgn)
+                          for sgn in (-1.0, 1.0)])
+        knots = np.array([move(self.tau + (t - t0), sgn)
+                          for sgn in (-1.0, 1.0)])
+        return steps, knots
+
+    def plan(self, t: float, state, cost, iterations: int = 1,
+             split=None) -> float:
+        """Replan from `state` at time t; returns the best rollout's cost.
+
+        With `sample_split`, `split` is (now, start): the third setpoint
+        at every step of the horizon as it stands (`split_ramp`), and the
+        same with a split move started at t, or None when one is not on
+        offer.  One candidate, the plan itself, is rolled out with
+        `start`; `self.want_split` says whether it came out best.  The
+        sampler does not start the move: whoever drives does, and the
+        next plan is then given it in `now`."""
         tic = time.perf_counter()
         state = np.asarray(state, float)
         if self.servo is not None and self.plans == 0:
@@ -787,15 +949,34 @@ class PredictiveSampler:
                 noise[1::4] *= 2.0                       # some wide ones
             noise[0] = 0.0                               # the plan itself
             cand = self.P + noise
+            swings = None
             if self.primitives and self.offer:
                 fixed = self._fixed(state)
                 cand[1:1 + len(fixed)] = fixed
+                if self.anchored:
+                    swings, knots = self._anchored(t, state)
+                    cand[2:4, :, 1] = knots       # the swings' two rows
+            else:
+                self._anchor = None
+            go = None
+            if split is not None and split[1] is not None:
+                go = self.N - 1                   # the plan itself, started
+                cand[go] = self.P
             cand = np.clip(cand, -self.a_max, self.a_max)
-            states, u = self.rollouts(state, cand)
+            a = self._spline(cand, self.t_steps)
+            if swings is not None:
+                a[2:4, :, 1] = swings
+            if split is not None:
+                third = np.tile(split[0], (self.N, 1))
+                if go is not None:
+                    third[go] = split[1]
+                a = np.concatenate([a, third[..., None]], axis=-1)
+            states, u = self.roll(state, a)
             costs = cost(states, u)
             best = int(np.argmin(costs))
             self.P = cand[best]
             self.best_cost = float(costs[best])
+            self.want_split = go is not None and best == go
         self.last_ms = (time.perf_counter() - tic) * 1e3
         self.total_ms += self.last_ms
         self.plans += 1

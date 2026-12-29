@@ -16,7 +16,9 @@ seconds.  What is commanded only moves the goal of the cost (DriveCost):
                      on (`sample_tread_long`): on shorter treads the
                      stance is 2WD whatever the mode;
   yaw rate           the yaw loop's setpoint (SideSync; the planner itself
-                     is planar and commands both sides equally).
+                     is planar and commands both sides equally, but for
+                     the hub torque between the two sides that
+                     `mpc.sample_split` gives it).
 
 The goal is kept where the cost stays a bowl: no further than
 `sample_lead` from the robot, and not past a riser or a drop taller than
@@ -45,9 +47,13 @@ from robot_state import DriveMode
 
 from .base import BalanceControllerBase, StateReference
 from .policy_obs import observe
-from .sampling_planner import (DriveCost, PlannerModel, PredictiveSampler,
-                               SideSync, torque_limits)
+from .sampling_planner import (SPLIT_STEP, DriveCost, PlannerModel,
+                               PredictiveSampler, Servo, SideSync, split_ramp,
+                               torque_limits)
 
+
+SPLIT_NEAR = 0.015  # m: a split move's label is 1 until the hub is this
+                    # near the height asked
 
 # What a record holds for every action (GoalDrivenController.recording).
 RECORD = ('t', 'state', 'obs', 'goal', 'target', 'v_cmd', 'v_ref', 'four_wd',
@@ -61,6 +67,17 @@ class GoalDrivenController(BalanceControllerBase):
     on the driving line.  A subclass decides the two inputs [u_d, u_t]:
     `_on_plan` is called every `sample_replan` seconds and `_act` at every
     tick; `_act` sets `self.u` and returns True when it has.
+
+    With `mpc.sample_split` there is a third input, u_s, the hub torque
+    added on the left and taken on the right, which replaces SideSync's
+    left/right hub correction.  It is not the subclass's to choose: it
+    holds the two clusters at the setpoint of `split_ramp` (Servo), and
+    the subclass only decides when a split move starts (`start_split`).
+    A record's label then has a third number: 1 where the sampler would
+    start a split move, or has one on and the hub is not yet at the
+    height asked (`SPLIT_NEAR`), else 0.  (Labelled 1 to the end of the
+    move, its last rows look like the stance just reached, and a network
+    trained on them started one move after another.)
     """
 
     def __init__(self, config):
@@ -69,6 +86,13 @@ class GoalDrivenController(BalanceControllerBase):
         self.pm = PlannerModel(config, m.sample_model_dt or None)
         self.sync = SideSync(self.pm, config)
         self.u_max = torque_limits(config)
+        # What a record's labels are fractions of.
+        self.label_max = np.append(self.u_max, 1.0) if self.pm.split \
+            else self.u_max
+        self.servo = Servo(self.pm, config, self.u_max)
+        self.split_time = float(m.sample_split_time)
+        self.split_straight = float(m.sample_split_straight)
+        self.split_settle = float(m.sample_split_settle)
         self.stand = config.robot.wheel_radius + config.robot.triplet_radius
         # Resting on two wheel pairs the hub is half a cluster radius lower.
         self.drop_4wd = 0.5 * config.robot.triplet_radius
@@ -111,14 +135,76 @@ class GoalDrivenController(BalanceControllerBase):
         self.fallen = False
         self.target_pitch = 0.0
         self.target_lean = 0.0
-        self.u = np.zeros(2)           # the inputs applied
-        self.u_label = np.full(2, np.nan)   # what the sampler would apply
-        self.a = np.full(2, np.nan)    # and its setpoints
+        nu = self.pm.nu
+        self.u = np.zeros(nu)          # the inputs applied
+        self.u_label = np.full(nu, np.nan)  # what the sampler would apply
+        self.a = np.full(nu, np.nan)   # and its setpoints
         self.by_teacher = True
         self._trip_L = self._trip_R = 0.0
         self._v_ref = 0.0
+        self._split_rest = 0.0         # the split setpoint between moves
+        self._split_t0 = None          # when the move that is on started
+        self._split_free = -math.inf   # no new move before this time
         if self.rec is not None:
             self.rec = []
+
+    # ------------------------------------------------------------------
+    # The split move (`mpc.sample_split`)
+    # ------------------------------------------------------------------
+
+    def split_ref(self, t):
+        """The setpoint of half the left/right hub difference at times t."""
+        return split_ramp(t, self._split_rest, self._split_t0, self.split_time)
+
+    def split_allowed(self, t: float, s) -> bool:
+        """
+        Whether a split move may start at time t in state s.  The rules
+        are the controller's, the same whoever drives; inside them the
+        sampler's cost, or the network, decides:
+
+          - none is on, and the last one ended `sample_split_settle` ago;
+          - the robot is not in the stance asked (the swing is on offer
+            under the same condition);
+          - open floor: no edge within `sample_lead` (near an edge the
+            stance changes by climbing);
+          - the robot is straight: the body upright and the clusters at
+            a stance angle, both within `sample_split_straight`.  The
+            move keeps whatever lean there is: started with the clusters
+            turned 30 deg by the recovery from a push, it leaves the
+            body leaning 30 deg.
+        """
+        if self._split_t0 is not None or t < self._split_free:
+            return False
+        pm = self.pm
+        f = pm.features(s)
+        bal = pm.balance(f, self.fall_time)
+        on_two = float(bal['hi'] - bal['lo']) > self.wide
+        e = pm.edges[:, 0]
+        clear = not e.size or float(np.abs(e - float(f['d'])).min()) > self.lead
+        turned = float(f['c'] + f['psi'])
+        turned -= SPLIT_STEP * round(turned / SPLIT_STEP)
+        straight = max(abs(float(f['theta'])), abs(turned)) < self.split_straight
+        return on_two != self.rest4 and clear and straight
+
+    def start_split(self, t: float, s) -> bool:
+        """Start a split move at time t, if one may start."""
+        if not self.split_allowed(t, s):
+            return False
+        self._split_t0 = float(t)
+        return True
+
+    def _drive_with(self, policy, sim_time: float, s) -> None:
+        """Set `self.u` from a network (policy_obs.Policy): its two
+        torques, and with the split its word on starting a move."""
+        out = policy(self.observation(s))
+        u = out[:2] * self.u_max
+        if self.pm.split:
+            if out[2] > 0.5:
+                self.start_split(sim_time, s)
+            u_s = self.servo.split_torque(self.pm.features(s),
+                                          self.split_ref(sim_time), u[1])
+            u = np.append(u, float(u_s))
+        self.u = u
 
     def set_velocity_command(self, velocity):
         self._velocity_command = float(velocity)
@@ -148,6 +234,7 @@ class GoalDrivenController(BalanceControllerBase):
         return {
             "u_drive":      float(self.u[0]),
             "u_triplet":    float(self.u[1]),
+            "u_split":      float(self.u[2]) if self.pm.split else 0.0,
             "trip_cmd_L":   float(self._trip_L),
             "trip_cmd_R":   float(self._trip_R),
             "mode_4wd":     float(self.four_wd),
@@ -265,7 +352,14 @@ class GoalDrivenController(BalanceControllerBase):
             self.target_position = self.goal = com
             above = float(f['z']) - float(pm.ground(d))
             self.four_wd = above < self.stand - 0.5 * self.drop_4wd
+            self._split_rest = SPLIT_STEP * round(float(f['psi']) / SPLIT_STEP)
             self._started = True
+        if self._split_t0 is not None and \
+                sim_time >= self._split_t0 + self.split_time:
+            self._split_rest += SPLIT_STEP      # the move is done
+            self._split_free = self._split_t0 + self.split_time \
+                + self.split_settle
+            self._split_t0 = None
         limits = self._move_goal(com, d, dt)
         if sim_time >= self._next_plan - 1e-9:
             # Rest on two wheel pairs only where there is room for it,
@@ -277,6 +371,11 @@ class GoalDrivenController(BalanceControllerBase):
         if self._act(sim_time, s) and self.rec is not None:
             self._record(sim_time, s, limits)
         yaw, leg = self.sync.corrections(s, dt, self.yaw_rate_setpoint)
+        if pm.split:
+            # The hub torque between the sides is an input of its own,
+            # within what one side's motor gives.
+            room = self.cfg.mpc.triplet_torque_max - 0.5 * abs(float(self.u[1]))
+            leg = float(np.clip(self.u[2], -room, room))
         self._trip_L = 0.5 * self.u[1] + leg
         self._trip_R = 0.5 * self.u[1] - leg
         return 0.5 * self.u[0] - yaw, 0.5 * self.u[0] + yaw
@@ -290,6 +389,9 @@ class SamplingBalanceController(GoalDrivenController):
         # The sampler's noise follows numpy's global seed, like the sensor
         # noise: a seeded run repeats.
         seed = int(np.random.randint(2 ** 31))
+        if m.sample_split and m.sample_refine not in ('', 'none'):
+            raise ValueError('mpc.sample_split is not built into '
+                             f"mpc.sample_refine '{m.sample_refine}'")
         if m.sample_refine == 'ilqg':
             from .ilqg import RefinedSampler
             self.sampler = RefinedSampler(self.pm, config, seed=seed,
@@ -306,6 +408,7 @@ class SamplingBalanceController(GoalDrivenController):
         self.noise_adapt = bool(m.sample_noise_adapt)
         self.noise_rest = float(m.sample_noise_rest)
         self.noise_stall = float(m.sample_noise_stall)
+        self.w_stance = float(m.sample_w_stance)
         self.stall_time = float(m.sample_stall_time)
         self.reset()
 
@@ -351,12 +454,35 @@ class SamplingBalanceController(GoalDrivenController):
         # while the robot is not in the stance asked for.
         on_two = float(bal['hi'] - bal['lo']) > self.wide
         self.sampler.offer = on_two != self.rest4
+        # A change of stance pending on open floor (no edge within
+        # `sample_lead`), with `sample_w_stance`: the height a rollout ends
+        # at counts more, and the swings on offer are one move, not started
+        # again at every replan.  Without it the robot waits on two wheel
+        # pairs until it happens to be moving, and asked down it can stay
+        # balanced upright on one.  Near an edge nothing changes: there
+        # the same candidates climb.
+        d = float(self.pm.features(s)['d'])
+        e = self.pm.edges[:, 0]
+        clear = not e.size or float(np.abs(e - d).min()) > self.lead
+        pending = self.w_stance > 0.0 and on_two != self.rest4 and clear
+        self.cost.w_stance = self.w_stance if pending else 0.0
+        self.sampler.anchored = pending
         if self.noise_adapt:
             self.sampler.scale = self._noise_scale(com, sim_time)
+        split = None
+        if self.pm.split:
+            # The split setpoint over the horizon as it stands, and with a
+            # move started now, where one may start (`split_allowed`).
+            times = sim_time + self.sampler.t_steps
+            start = None
+            if self.split_allowed(sim_time, s):
+                start = split_ramp(times, self._split_rest, sim_time,
+                                   self.split_time)
+            split = (self.split_ref(times), start)
         first = self.sampler.plans == 0
         self.sampler.plan(sim_time, s, self.cost,
                           iterations=self.first_iters if first
-                          else self.iters)
+                          else self.iters, split=split)
         self.max_plan_ms = max(self.max_plan_ms, self.sampler.last_ms)
 
     def _act(self, sim_time, s) -> bool:
@@ -368,9 +494,25 @@ class SamplingBalanceController(GoalDrivenController):
         if sim_time >= self._next_fb - 1e-9:
             # The feedback of the plan, on the state as it is now; its
             # torques are held as they are inside a rollout.
-            self.a = np.array(self.sampler.action(sim_time))
+            a = np.array(self.sampler.action(sim_time))
+            if self.pm.split:
+                want = self.sampler.want_split and self._split_t0 is None
+                if want and self._teacher_drives():
+                    self.start_split(sim_time, s)
+                f = self.pm.features(s)
+                off = float(f['z'] - self.pm.ground(f['d'])) - self.stand \
+                    + (self.drop_4wd if self.rest4 else 0.0)
+                on = want or (self._split_t0 is not None
+                              and abs(off) > SPLIT_NEAR)
+                a = np.append(a, float(self.split_ref(sim_time)))
+            self.a = a
             self.u = servo.torques(s, self.a)
             self.u_label = self.u.copy()
+            if self.pm.split:
+                self.u_label[2] = float(on)
             self._next_fb = sim_time + servo.period
             return True
         return False
+
+    def _teacher_drives(self) -> bool:
+        return True

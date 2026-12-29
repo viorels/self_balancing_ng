@@ -570,6 +570,47 @@ For the teacher (all off by default; set with `--set`):
   three spline knots. `tools/check_ilqg.py` checks its model against
   rollouts.
 - **More sampling rounds per replan** (`mpc.sample_iters`).
+- **Prompt changes of stance** (`mpc.sample_w_stance`, 4 in the data
+  recorded from 29 December). On open floor, while the stance is not the
+  one asked, the hub height at a rollout's end counts that many times
+  more, and the swing candidates are one move anchored when first
+  offered instead of started again at every replan. Without it the
+  sampler rises from rest only once the robot is moving (about 4 s in
+  `transition`) and, asked down, can stay balanced on one pair; a
+  network trained on that learns to stay.
+- **Changes of stance without leaning** (`mpc.sample_split`). The
+  planner commands both sides equally, and `SideSync` holds the two hubs
+  at the same angle, so the one way it had to change stance on level
+  ground was the swing: lean the body over one wheel pair and turn both
+  clusters up under it. With this option the two clusters can also turn
+  opposite ways, 60 degrees each (a "split move"). The two hub torques'
+  reactions on the body cancel, so the body stays upright and the robot
+  rises or comes down where it stands; the clusters then differ by 120
+  degrees more, which is the same stance.
+  - There is a third input, a hub torque added on the left and taken on
+    the right. `Servo` gives it, as a PD on half the left/right hub
+    difference (in place of `SideSync`'s), also inside rollouts.
+  - The move is a fixed 0.4 s ramp of that setpoint (`split_ramp`),
+    owned by the controller. At every replan one candidate, the plan
+    itself with the move started now, is rolled out, and the move starts
+    when it is the cheapest; it then runs to its end.
+  - It may start only where the controller allows
+    (`GoalDrivenController.split_allowed`): the stance is not the one
+    asked, open floor (no edge within `sample_lead`), the robot straight
+    (body pitch and cluster angle within `sample_split_straight` of a
+    stance), no move on, and 0.5 s after the last. A move keeps whatever
+    lean there is, so for a tilted robot the swing is the move.
+  - The balance term takes the support in the robot's midplane, the
+    mean of the two sides' spans: half way through the move the left
+    cluster stands on its front wheel and the right one on its rear
+    wheel, and the support is the point between them, under the hub.
+  - Nothing forces the change: the stance asked stays a preference of
+    the cost (the hub height term). At rest and straight the move costs
+    nothing and is taken at once (0.16 s up with 1 degree of pitch;
+    the swing with `sample_w_stance` takes 0.42 s and leans 20 degrees);
+    driving at 0.4 m/s it is taken in about half the runs.
+  - `tools/run_headless.py shift` asks for changes of stance while
+    driving and just after pushes.
 - `tools/label_noise.py` measures the teacher's actions as labels: their
   spread when the same state is asked again with other noise, and their
   change from one plan to the next, by regime.
@@ -583,15 +624,30 @@ The data and the student:
   run; the `mixed` scenario is a random terrain driven with speeds,
   stops, pushes and mode changes drawn from the seed.
 - **Inputs** (`controllers/policy_obs.py`, 20 numbers): body pitch and
-  rate, speed, cluster angle (as `sin 3c`, `cos 3c`) and rate, hub height,
+  rate, speed (both in the robot's own vertical plane, whichever way it
+  has turned), cluster angle (as `sin 3c`, `cos 3c`) and rate, hub height,
   goal offset, speed and stance asked, the two nearest edges ahead and
   behind (distance and height), ground slope under the hub and at the
   goal. From the simulator's true state and the configured terrain, as
-  the teacher's.
+  the teacher's. A network for `mpc.sample_split` has three more (the
+  left/right hub difference as `sin 6psi`, `cos 6psi`, and its rate),
+  its cluster angle is the left cluster's, and it has a third output:
+  above 0.5 it starts a split move, under the controller's rules (the
+  ramp and the torque that follows it are the controller's, not the
+  network's). Its label is 1 where the sampler would start a move or
+  has one on with the hub not yet at the height asked. `tools/train_policy.py`
+  trains such a network when any run in its data was recorded with the
+  option (older runs are brought along; `--pending` leaves out their
+  changes of stance on open floor, `--boost` weights the rows with the
+  label on), and the `policy` controller reads from the weights' file
+  which kind it runs.
 - **Network.** MLP, ELU, tanh output: the torques `[u_d, u_t]` as
   fractions of their limits, every 10 ms. `tools/train_policy.py` trains
   it with PyTorch (`requirements-train.txt`) and writes an `.npz` that
-  `policy_obs.Policy` runs with numpy.
+  `policy_obs.Policy` runs with numpy. `--legacy` and `--waiting` name
+  the directories recorded before the heading and stance fixes of 29
+  December, whose stale rows are left out. A network's run seeds mostly
+  repeat one outcome: compare networks over training seeds (`--seed`).
 - **Controllers** (`control_policy.py`). `policy`: the network drives;
   the goal logic and `SideSync` are the sampling controller's. `dagger`:
   the sampler labels every tick while the network drives a share of the

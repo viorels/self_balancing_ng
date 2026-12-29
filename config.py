@@ -289,6 +289,37 @@ class MPCConfig:
                                        #    this many times its mean again (a
                                        #    change of stance costs more than
                                        #    staying until it is done)
+    sample_w_stance: float = 0.0       # while the stance is not the one asked
+                                       #    and the robot is on open floor (no
+                                       #    edge within `sample_lead`), the hub
+                                       #    height at a rollout's end counts
+                                       #    this many times more and the swings
+                                       #    on offer are one move, anchored
+                                       #    when first offered.  At 0 a change
+                                       #    of stance from rest costs twice
+                                       #    what staying does: the rise waits
+                                       #    until the robot is moving (about
+                                       #    4 s in `transition`)
+    sample_split: bool = False         # a third input: a hub torque added on
+                                       #    the left and taken on the right,
+                                       #    so that the two clusters can turn
+                                       #    opposite ways, a change of stance
+                                       #    that does not lean the body.  It
+                                       #    is offered beside the swing
+                                       #    (`sample_primitives`) and the cost
+                                       #    picks.  Not with sample_refine
+    sample_split_time: float = 0.4     # s the move takes (each hub 60 deg)
+    sample_split_settle: float = 0.5   # s after a move before the next may
+                                       #    start
+    sample_split_straight: float = 0.2 # rad: it is on offer only while the
+                                       #    body pitch and the clusters'
+                                       #    angle from a stance are within
+                                       #    this (else the swing is the move)
+    sample_fb_split_kp: float = 20.0   # Nm/rad, its servo on half the
+                                       #    left/right hub difference
+    sample_fb_split_kd: float = 0.3    # Nm s/rad (see Servo)
+    sample_w_u_split: float = 0.008    # its weight in the cost (Nm^2): as
+                                       #    the hub torque's, per side
     sample_primitives: bool = True     # fixed plans tried while the robot is
                                        #    not in the stance asked for
                                        #    (PredictiveSampler._fixed; with the
