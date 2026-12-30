@@ -552,7 +552,8 @@ need not be real time, and its actions are recorded as training data.
 Measurements, and what is decided and what is not:
 `docs/plans/SAMPLING_CONTROLLER_PLAN.md`, "Teacher and student".
 
-For the teacher (all off by default; set with `--set`):
+For the teacher (off by default and set with `--set`, except the split,
+which is on):
 
 - **Torque continuity** (`mpc.sample_du_applied`, with `mpc.sample_w_du`
   raised). The cost's input-change term then also counts the change from
@@ -578,7 +579,9 @@ For the teacher (all off by default; set with `--set`):
   sampler rises from rest only once the robot is moving (about 4 s in
   `transition`) and, asked down, can stay balanced on one pair; a
   network trained on that learns to stay.
-- **Changes of stance without leaning** (`mpc.sample_split`). The
+- **Changes of stance without leaning** (`mpc.sample_split`, on by
+  default since 29 December; the iLQG polish is not built for it and
+  needs it off). The
   planner commands both sides equally, and `SideSync` holds the two hubs
   at the same angle, so the one way it had to change stance on level
   ground was the swing: lean the body over one wheel pair and turn both
@@ -611,6 +614,42 @@ For the teacher (all off by default; set with `--set`):
     driving at 0.4 m/s it is taken in about half the runs.
   - `tools/run_headless.py shift` asks for changes of stance while
     driving and just after pushes.
+  - With it the sampler's standard sweeps are flat 40/40 and terrain
+    80/80, and on one wheel pair it stands upright (0.3 degrees RMS
+    against 10).
+- **The linear MPC's law on open floor** (`mpc.sample_nominal`,
+  `NominalLaw` in `sampling_planner.py`). The sampler is a random search
+  redone 100 times a second, so its torques are restless even where the
+  answer is simple, and a network that copies it wobbles. The linear MPC
+  does not. `NominalLaw` is the law that MPC reduces to while no limit
+  is active: an LQR on the MPC's own state
+  `[s, s_dot, theta, theta_dot, lambda, lambda_dot]` and the last
+  torques, with the MPC's weights (`q_diag`, `r_diag`, and `rd_diag` on
+  the change of torque), one gain for 4WD and one for one wheel pair,
+  from `PlanarPlant.linearize` at the 10 ms period of the feedback. It
+  is clipped to the torque limits and, in 4WD, the tipping limit. Its
+  reference is the sampling controller's goal point and the speed that
+  point moves at.
+  - `'only'`: the law drives alone, with no search (faster than real
+    time; flat ground only, it knows nothing of edges).
+  - `'on'`: one rollout of every replan runs the law over the whole
+    horizon and is scored on the same `DriveCost` as the plans. The law
+    drives unless the best plan is cheaper by more than
+    `sample_nominal_margin` (0.7) of the law's cost and by more than
+    `sample_nominal_floor` (0.5), and takes over again at half that.
+    It is on offer only on open floor (no edge within `sample_lead`),
+    in the stance asked, and with no split move on: near edges and for
+    changes of stance the teacher is the sampler as before. While the
+    law drives, the robot's torques are the law on the state as it is,
+    every 10 ms.
+  - `sample_nominal_every`: while the law drives and stays on offer the
+    search runs only every that many replans (10 measured: the flat
+    sweep takes 5 minutes instead of about 20, with the same results).
+  - With `'off'` the controller is the committed one to the digit.
+  - The law's rollout reads the stance from each cluster on its own
+    (after a split move the two stand 120 degrees apart, and their mean
+    reads as the other stance).
+  - Not built into the iLQG polish.
 - `tools/label_noise.py` measures the teacher's actions as labels: their
   spread when the same state is asked again with other noise, and their
   change from one plan to the next, by regime.
@@ -622,7 +661,8 @@ The data and the student:
   network's inputs, goal, stance asked, the sampler's setpoints and
   torques. `tools/run_headless.py --record DIR` writes one `.npz` per
   run; the `mixed` scenario is a random terrain driven with speeds,
-  stops, pushes and mode changes drawn from the seed.
+  stops, pushes and mode changes drawn from the seed, and `roam` is the
+  same on flat ground.
 - **Inputs** (`controllers/policy_obs.py`, 20 numbers): body pitch and
   rate, speed (both in the robot's own vertical plane, whichever way it
   has turned), cluster angle (as `sin 3c`, `cos 3c`) and rate, hub height,
@@ -646,7 +686,11 @@ The data and the student:
   it with PyTorch (`requirements-train.txt`) and writes an `.npz` that
   `policy_obs.Policy` runs with numpy. `--legacy` and `--waiting` name
   the directories recorded before the heading and stance fixes of 29
-  December, whose stale rows are left out. A network's run seeds mostly
+  December, whose stale rows are left out. A recording notes whether
+  its teacher had the linear law (`nominal` in its meta); when any run
+  in the data did, the other runs keep only the rows that teacher
+  leaves to the sampler (within 0.4 m of an edge, or not in the stance
+  asked; `--keep-floor` keeps all). A network's run seeds mostly
   repeat one outcome: compare networks over training seeds (`--seed`).
 - **Controllers** (`control_policy.py`). `policy`: the network drives;
   the goal logic and `SideSync` are the sampling controller's. `dagger`:

@@ -13,7 +13,7 @@ Usage:
     .venv/bin/python tools/train_policy.py DIR [DIR ...] --out policy.npz
         [--hidden 256,256,256] [--epochs 60] [--batch 4096] [--lr 1e-3]
         [--recompute] [--legacy DIR ...] [--waiting DIR ...] [--seed 0]
-        [--pending DIR ...]
+        [--pending DIR ...] [--keep-floor]
 
     --recompute   build the inputs again from the recorded simulator
                   states and each run's terrain, instead of using the ones
@@ -38,6 +38,15 @@ Usage:
     --boost W     with `mpc.sample_split`: rows where a split move is on
                   count W times in the loss (default 20; they are a few
                   in a thousand)
+
+    --keep-floor  keep the open-floor rows of runs recorded without the
+                  linear law (see below)
+
+If any run was recorded with `mpc.sample_nominal=on` (the sampler hands
+open floor to the linear law, which is calm), the other runs keep only
+the rows that teacher leaves to the sampler: within 0.4 m of an edge, or
+not in the stance asked (`law_rows`).  Their other rows are the old
+teacher's restless answer to a question the law now answers.
 
 If any run was recorded with `mpc.sample_split` (three labels a row), the
 network is trained for it: the inputs of policy_obs.obs_names(True) and a
@@ -123,7 +132,25 @@ def stale_rows(z, obs, turned_too: bool, rise_time: float = RISE_TIME):
     return ~(turned | waiting), int(turned.sum()), int((waiting & ~turned).sum())
 
 
-def load(dirs, again: bool, legacy=(), waiting=(), pending=()):
+def with_law(meta) -> bool:
+    """Was this run recorded with `mpc.sample_nominal=on`?"""
+    return meta.get('nominal') == 'on' or any(
+        s.replace(' ', '') == 'mpc.sample_nominal=on'
+        for s in meta.get('sets', ()))
+
+
+def law_rows(obs):
+    """Rows where the linear law is on offer (control_sampling, `law_ok`):
+    open floor and the stance asked."""
+    col = {n: obs[:, i] for i, n in enumerate(OBS_NAMES)}
+    up = col['above'] > -0.03                   # on one wheel pair
+    asked_up = col['rest4'] < 0.5
+    return (up == asked_up) & (
+        np.minimum(col['ahead1_d'], col['behind1_d']) > RISE_CLEAR)
+
+
+def load(dirs, again: bool, legacy=(), waiting=(), pending=(),
+         keep_floor: bool = False):
     """Rows of every run: inputs, labels, the run each belongs to; and
     whether they are those of `mpc.sample_split`."""
     files = sorted(f for d in dirs for f in glob.glob(os.path.join(d, '*.npz')))
@@ -140,8 +167,10 @@ def load(dirs, again: bool, legacy=(), waiting=(), pending=()):
     metas = [json.loads(str(np.load(f)['meta'])) for f in files]
     split = any(len(m['u_max']) == 3 for m in metas)
     names = obs_names(split)
+    calm = [with_law(m) for m in metas]
+    floor = any(calm) and not keep_floor
     X, Y, run = [], [], []
-    n_turned = n_waiting = n_brought = 0
+    n_turned = n_waiting = n_brought = n_floor = 0
     for i, (f, meta) in enumerate(zip(files, metas)):
         z = np.load(f)
         if not len(z['t']):
@@ -169,6 +198,10 @@ def load(dirs, again: bool, legacy=(), waiting=(), pending=()):
             ok &= keep
             n_turned += a
             n_waiting += b
+        if floor and not calm[i]:
+            gone = ok & law_rows(obs)
+            n_floor += int(gone.sum())
+            ok &= ~gone
         X.append(obs[ok])
         Y.append(y[ok])
         run.append(np.full(int(ok.sum()), i))
@@ -178,6 +211,9 @@ def load(dirs, again: bool, legacy=(), waiting=(), pending=()):
     if old or wait or pend:
         print(f'stale rows left out: {n_turned} turned, {n_waiting} '
               'waiting for a change of stance')
+    if any(calm):
+        print(f'{sum(calm)} runs recorded with the linear law; open-floor '
+              f'rows of the other runs left out: {n_floor}')
     return (np.concatenate(X), np.concatenate(Y), np.concatenate(run), files,
             split)
 
@@ -205,6 +241,7 @@ def main():
     ap.add_argument('--pending', nargs='*', default=[], metavar='DIR')
     ap.add_argument('--boost', type=float, default=20.0)
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--keep-floor', action='store_true')
     args = ap.parse_args()
 
     try:
@@ -215,7 +252,8 @@ def main():
                          'pip install -r requirements-train.txt')
 
     X, Y, run, files, split = load(args.dirs, args.recompute, args.legacy,
-                                   args.waiting, args.pending)
+                                   args.waiting, args.pending,
+                                   args.keep_floor)
     out_names = ('u_d', 'u_t', 'split')[:Y.shape[1]]
     # Rows where a split move is on are few: they count more.
     W = np.where(Y[:, 2] > 0.5, args.boost, 1.0) if split \

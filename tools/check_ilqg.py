@@ -80,7 +80,9 @@ def main():
     np.random.seed(args.seed)
     cfg = H.build_config(dict(
         controller='sampling', noise=1, flip=1, seed=args.seed,
-        sets=['mpc.sample_refine=ilqg'] + list(args.set)))
+        # The polish is not built for the split's third input.
+        sets=['mpc.sample_refine=ilqg', 'mpc.sample_split=false']
+        + list(args.set)))
     with H.Quiet():
         ctrl, state, t = reach(cfg, args.scenario, args.mode, args.t,
                                args.speed)

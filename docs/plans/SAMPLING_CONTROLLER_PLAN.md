@@ -232,6 +232,34 @@ still reachable:
   2WD from perturbed starts: fall time 0.5 s, base-speed lead 0.3 s held
   with a quarter of the displacement): in the loop `drive2` fell and
   `transition` missed. Reverted.
+- **Driving with a speed command that varies** (29 and 30 December;
+  reverted on the user's decision, who wants a robot that does not
+  wobble when driven, not one that follows a sinusoid). Tried on the
+  teacher: telling the cost the speed commanded instead of never less
+  than `sample_cruise`, a limit of 1.0 m/s² on how fast that speed
+  changes, and a heavier cost on body pitch; then two student rounds
+  (6 and 7) with training leaving out the 301 680 older rows asked for
+  another speed than commanded. Three findings worth keeping:
+  - Under the present rule the cost is told 0.4 m/s for every command
+    between 0 and 0.4, and the robot runs ahead of its goal by 6 cm
+    (4WD) and 9 cm (2WD) at 0.22 m/s, by nothing at 0.45 m/s.
+  - A command that drops from 0.3 m/s to 0 in one tick makes the
+    planner answer with the full hub torque, and the body swings about
+    20° back for 0.4 s. A limit of 1.0 m/s² on the command removed it
+    (`drive4` peak pitch 5.8° against 10.8°); the linear MPC has the
+    same limit.
+  - A heavier pitch cost (`sample_upright_smooth=0.05`,
+    `sample_w_upright=20`) halves the 2WD driving pitch on flat and
+    passes `transition` 5/5 with the split, but falls on steps: terrain
+    76/80 against 79/80 without it.
+
+  The networks drove a varying speed far more calmly than round 5's
+  and were less reliable on terrain (74/80 and 62/80 against 78 and
+  75), which was never traced to the rows left out. The code as it was
+  is `data/drive/varying_speed.patch`; the recordings, networks and
+  logs are in `data/varying_speed/` and `data/drive/`. Do not run
+  those networks with the present code: they were trained to be told
+  the speed commanded.
 
 ## Open problems, most important first
 
@@ -1097,14 +1125,190 @@ Rows with the split label on count 20 times in the loss (`--boost`).
   teacher could not; before they were enforced, round 5 seed 0 failed
   `transition` 0/10 by rising again right after coming down.
 
+### The calm teacher: the linear MPC's law on open floor (30 December, laptop)
+
+Why: the network wobbles when a person drives it because it copies the
+sampler, a random search redone 100 times a second. The linear MPC does
+not wobble. The user chose one calmer teacher (not two teachers, not a
+switch of controllers): the sampler is given the MPC's linear law and
+returns it wherever it finds nothing clearly better. What is built is
+described in `docs/MPC_CONTROLLER.md` (`mpc.sample_nominal`, off by
+default). Logs and recordings: `data/law/`.
+
+**The law alone** (`mpc.sample_nominal=only`, seeds 0 to 4, 30/30 in 9 s
+of wall time; the MPC 30/30). Peak / RMS pitch, the MPC's in brackets:
+`balance4` 1.7° / 0.3° (1.8° / 0.3°), `balance2` 1.7° / 0.2° (1.7° /
+0.3°), `drive4` 1.7° / 0.2° (1.8° / 0.3°), `drive2` 5.6° / 1.9° (6.4° /
+2.0°), `push4` 2.3° / 0.5° (1.9° / 0.4°), `push2` 5.5° / 1.6° (6.1° /
+1.8°). It needs no limit on the acceleration of its reference. It is
+told the speed the goal point moves at, not `v_ref` (which is 0.4 m/s
+for any slower command); the cost and the network keep `v_ref`.
+
+**As the sampler's preferred candidate** (`on`). What the traces showed
+and the rules that came of it:
+
+- At a jump of the command the best plan costs 40 to 60% less than the
+  law for about 0.3 s, because the cost rates the chase of the goal.
+  With a margin of 0.3 the sampler took over at every jump (`drive4`
+  peak 9.5°); the margin is 0.7. When a change of stance is asked the
+  plan costs a tenth of the law's, and nearing a curb 0.4, 0.24, 0.02.
+- The law's cost rises only about 0.4 s before a riser, too late: with
+  the law on offer everywhere a curb run fell. It is on offer only with
+  no edge within `sample_lead` (0.4 m), in the stance asked, and with
+  no split move on.
+- After a split move the clusters stand 120° apart and their mean reads
+  as the other stance; the law's share in `transition` was 32 to 41% and
+  the peak pitch 18° until the law read each side (84 to 89%, 5.8°).
+
+**Searching less while the law drives** (`sample_nominal_every=10`):
+the flat set with `shift`, 2 seeds, takes 226 s instead of 1005 s, with
+the same passes (17/18; `shift` seed 0 misses either way).
+
+**Standard sweeps** with `on` and every 10, against the teacher of 29
+December. Flat 40/40 in 314 s; peak / RMS pitch:
+
+| | Law on | 29 December |
+|---|---|---|
+| `balance4` | 1.7° / 0.3° | 3.7° / 1.1° |
+| `balance2` | 1.7° / 0.2° | 1.7° / 0.3° |
+| `drive4` | 1.7° / 0.2° | 10.8° / 2.4° |
+| `drive2` | 5.6° / 1.9° | 15.4° / 5.1° |
+| `transition` | 7.5° / 2.0° | 15.0° / 4.4° |
+| `push4` | 2.3° / 0.5° | 11.2° / 2.8° |
+| `push2` | 5.5° / 1.6° | 10.9° / 3.0° |
+| `flip` | 10.0° / 2.4° | 11.7° / 2.6° |
+
+Terrain 78/80 in 5762 s (80/80 on 29 December). The law drives 14 to
+66% of the ticks of a stairs or curb run, 63% of `ramp4`, 99% of
+`ramp2` (3 seeds); the ramps are calm (`ramp4` 6.7° / 1.6° against
+13.8° / 3.0°, `ramp2` 5.3° / 1.5° against 15.4° / 5.2°) and the rows
+with risers are within 2° RMS of before.
+
+**The law costs 4WD stair descents about one run in ten; why is not
+known.** The two falls of the sweep are `stairs_updown` seed 3 and
+`stairs_down` seed 0, both starting in 4WD, both at the first drop of
+the descent with the sampler driving for a second before. Run again
+alone both fall again, and both pass with the law off and with the
+search at every replan (`data/law/diag/`). On ten more seeds (5 to 14)
+of the two scenarios from 4WD (`data/law/desc_*`):
+
+| 4WD `stairs_down` and `stairs_updown` | Seeds 0 to 4 | Seeds 5 to 14 |
+|---|---|---|
+| Law off | 10/10 | 19/20 |
+| Law on, search every 10th replan | 8/10 | 17/20 |
+| Law on, search every replan | | 18/20 |
+
+Searching less is not the cause (3 falls against 2). With the law on 7
+of 50 runs fell, with it off 1 of 30: likely a real cost, not proved at
+these counts. The states at the edge look alike in the runs that fall
+and those that pass (the robot reaches the drop at up to 1 m/s either
+way). Not tried: withholding the law further from a drop than
+`sample_lead` while in 4WD. The option stays off by default.
+
+**As labels** (`tools/label_noise.py --runs flat4,flat2`): the spread of
+the torques when the same state is asked again is 0 with the law
+driving (0.4 to 3.4% of the limits without), and the RMS pitch while
+cruising is 0.1° in 4WD and 1.4° in 2WD (3.3° and 5.1°).
+
+**For the student.** The law also depends on the last torques (it is a
+low-pass of one to two ticks on them), which the network does not see;
+a network without them can only learn the law's slow part. Recordings
+note their teacher (`nominal` in the meta), and `tools/train_policy.py`
+leaves out, from runs recorded without the law, the rows where the law
+is on offer (open floor and the stance asked): 505,489 of the rows of
+rounds 0 to 5, all of rounds 2 and 3; 458,169 stay, 319,373 of them
+within 0.2 m of an edge. `tools/run_headless.py roam` is the `mixed`
+scenario on flat ground, to record the open floor again.
+
+**Rounds c0 and c1: the student of the calm teacher.** Both with the
+law on and the search every 10th replan, on the laptop.
+
+- c0, the teacher alone: the flat set, `shift`, `ramp4`, `ramp2`, seeds
+  500 to 504 (55 runs, 14 minutes; 54 pass), and `roam`, seeds 500 to
+  519 from both start modes (40 runs of 40 s, 71 minutes; none fell).
+- c1, DAgger (`dagger_beta` 0.5): the same 55 runs twice, with each c0
+  network driving (seeds 600 to 604 and 610 to 614), `curb` (10 runs,
+  the seed 0 network) and `roam` (20 runs, the seed 1 network): 140
+  runs, 71 minutes.
+- Training with rounds 0 to 5 under the rule above: 5 minutes for two
+  seeds side by side; the sweeps of one network 3 minutes.
+
+Peak / RMS pitch and passes (5 seeds; `data/c0_student/`):
+
+| | Calm teacher | c0 s0 | c0 s1 | c1 s0 | c1 s1 | Round 5 s0 |
+|---|---|---|---|---|---|---|
+| `drive4` | 1.7° / 0.2° | 1.7° / 0.6° | 3.5° / 1.4° | 1.7° / 0.3° | 1.7° / 0.3° | 7.9° / 1.6° |
+| `drive2` | 5.6° / 1.9° | 12.6° / 3.8° | 16.4° / 4.7° | 6.3° / 2.1° | 5.9° / 2.0° | 15.7° / 5.7° |
+| `transition` | 7.5° / 2.0° | 1/5 | 13.1° / 4.2° | 20.2° / 4.6° | 5.6° / 1.4° | 18.8° / 5.5° |
+| `push4` | 2.3° / 0.5° | 8.5° / 2.2° | 11.1° / 5.3° | 3.0° / 0.6° | 2.8° / 0.6° | 16.7° / 3.9° |
+| `push2` | 5.5° / 1.6° | 7.1° / 2.6° | 5.2° / 1.6° | 5.5° / 1.7° | 5.7° / 1.6° | 13.5° / 6.7° |
+| `flip` | 10.0° / 2.4° | 7.6° / 1.7° | 10.2° / 2.3° | 10.2° / 2.4° | 9.4° / 2.3° | 28.8° / 7.0° |
+| `shift` | 4/5 | 0/5 | 34.1° / 9.2° | 28.8° / 6.5° | 23.4° / 4.5° | 17.9° / 3.7° |
+| `roam` (10 runs) | 40/40 at other seeds | 10/10 | 10/10 | 9/10 | 9/10 | 9/10 |
+| `ramp4` | 6.7° / 1.6° | 15.3° / 4.1° | 14.2° / 3.6° | 3.6° / 1.0° | 3.3° / 1.0° | 5.9° / 1.6° |
+| `ramp2` | 5.3° / 1.5° | 0/5 | 4/5 | 6.9° / 4.3° | 6.9° / 4.1° | 23.3° / 6.5° |
+| Flat, `shift`, `roam` | | 46/55 | 55/55 | 54/55 | 54/55 | 54/55 |
+| Terrain | 78/80 | 68/80 | 72/80 | 74/80 | 78/80 | 78/80 |
+
+- **After one DAgger round the network is as calm as its teacher on
+  flat ground and ramps**, which is the linear MPC's level; without
+  DAgger it is not (the calm teacher visits few states, and a network
+  that drifts has no data where it ends up).
+- Terrain: one of the two c1 networks equals round 5 (78/80), the other
+  loses `stairs` from 4WD (2/5; it reaches the 20 cm top tread and is
+  not in a stance there, the old problem of that top) and runs on past
+  the end of two 4WD descents (RAN). None fell on terrain.
+  No terrain was recorded with the calm teacher except 10 `curb` runs;
+  the rows near edges are those of rounds 0 to 5.
+- Open: one `roam` run in ten falls (as with round 5), `shift` leans
+  more than round 5 (23° to 29° peak against 18°), and the network does
+  not see the last torques (see above).
+
+Commands:
+
+    L="--set mpc.sample_nominal=on --set mpc.sample_nominal_every=10"
+    # round c0 (teacher) and c1 (DAgger, D = --controller dagger $L
+    #   --set mpc.dagger_beta=0.5 --record data/c1, P0/P1 = --set
+    #   mpc.policy_path=data/policy_c0_s0.npz / _s1.npz)
+    .venv/bin/python tools/run_headless.py flat shift ramp4 ramp2 --controller sampling \
+        --sweep --speeds 0.4 --seeds 500-504 $L --record data/c0
+    .venv/bin/python tools/run_headless.py roam --controller sampling \
+        --sweep --speeds 0.4 --seeds 500-519 $L --record data/c0
+    .venv/bin/python tools/run_headless.py flat shift ramp4 ramp2 $D $P0 --seeds 600-604
+    .venv/bin/python tools/run_headless.py flat shift ramp4 ramp2 $D $P1 --seeds 610-614
+    .venv/bin/python tools/run_headless.py curb $D $P0 --seeds 600-604
+    .venv/bin/python tools/run_headless.py roam $D $P1 --seeds 600-609
+    .venv/bin/python tools/train_policy.py data/r0 data/r1 data/r2 data/r3 data/r4 data/r5 \
+        data/c0 data/c1 --legacy data/r0 data/r1 --pending data/r0 data/r1 data/r2 data/r3 \
+        --seed 1 --out data/policy_c1_s1.npz                                  # and --seed 0
+    .venv/bin/python tribot_sim.py --terrain flat --controller policy --policy data/policy_c1_s1.npz
+    # the law alone against the MPC (seconds)
+    .venv/bin/python tools/run_headless.py balance4 balance2 drive4 drive2 push4 push2 \
+        --controller sampling --sweep --seeds 0-4 --speeds 0.4 --set mpc.sample_nominal=only
+    # the calm teacher: flat set (5 minutes), terrain (1.6 hours)
+    .venv/bin/python tools/run_headless.py flat --controller sampling --sweep \
+        --seeds 0-4 --speeds 0.4 $L
+    .venv/bin/python tools/run_headless.py curb stairs_updown stairs_down ramp4 ramp2 \
+        rampstairs stairs course random --controller sampling --sweep --seeds 0-4 \
+        --speeds 0.4 $L
+
 ### What is next
 
 Not decided. In order of what the rounds point at:
 
+-1. **After the calm teacher (30 December).** The 4WD stair descents
+   with the law on (one fall in seven against one in thirty), before
+   `mpc.sample_nominal=on` can be the default or terrain is recorded
+   with it; terrain recorded with the calm teacher (`mixed`, a pod
+   job: 40 `roam` runs alone took 71 minutes on the laptop) and a
+   DAgger round on it; more training seeds for round c1; the last
+   torques as inputs of the network if it stays rougher than the law
+   somewhere; the fall in one `roam` run in ten.
 0. **Decisions for the user after round 4.** `sample_w_stance` does not
-   become the default (the stance asked is a recommendation). Open:
-   whether `sample_split` becomes the default (the teacher's standard
-   sweeps with it are in the round 4 part); and what the robot should
+   become the default (the stance asked is a recommendation);
+   `sample_split` is the default since 29 December (set it false for
+   the iLQG polish, which commit `4a0d797` had broken by passing it the
+   split setpoints and which runs again). Open: what the robot should
    do when asked to change stance while driving, where the teacher now
    obeys about half the time and each network always or never.
 1. **Compare networks over training seeds, not run seeds.** Three to
@@ -1142,7 +1346,16 @@ the laptop (54 and 30 minutes), each with the network of the round
 before driving, then the final training (15 minutes). Rounds 4 and 5
 (the split) are recorded on the laptop too (31 and 38 minutes), round 5
 with a round 4 network driving, and each trained twice (20 minutes for
-the two side by side).
+the two side by side). Rounds c0 and c1 (the calm teacher) are recorded
+on the laptop too (85 and 71 minutes) with the commands of that
+section, and each trained in 5 minutes.
+
+`tools/check_ilqg.py` does not repeat: the 2 s it drives with the polish
+before testing end in another state every run, and about one run in ten
+it lands where a contact changes within the tested stages and prints
+FAILED on the model test (3 of 32 runs on 30 December; 1 of 8 on commit
+`92f70b2`, which introduced it). Run it again before reading a failure
+as a regression.
 
 Commands:
 

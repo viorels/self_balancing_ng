@@ -268,6 +268,26 @@ class MPCConfig:
                                        #    from the robot (a robot held up at
                                        #    a riser does not wind the goal up)
     sample_cruise: float = 0.4         # m/s towards a position set directly
+    sample_nominal: str = 'off'        # the linear law the MPC reduces to
+                                       #    on level ground (NominalLaw).
+                                       #    'only': it drives alone, no search
+                                       #    (flat ground, no change of stance).
+                                       #    'on': it is one of the sampler's
+                                       #    candidates and drives unless the
+                                       #    best plan is cheaper by more than
+                                       #    the margin
+    sample_nominal_margin: float = 0.7 # that margin, as a share of the law's
+                                       #    cost; the law takes over again at
+                                       #    half of it.  At a jump of the
+                                       #    speed command the best plan costs
+                                       #    0.4 to 0.6 of the law (it chases
+                                       #    the goal harder, and swings the
+                                       #    body doing it); where the law
+                                       #    fails, a tenth or less
+    sample_nominal_floor: float = 0.5  # and never less than this (cost)
+    sample_nominal_every: int = 1      # while the law drives and stays on
+                                       #    offer, search only every so many
+                                       #    replans
     sample_edge_max: float = 0.15      # m, the goal does not go past a riser
                                        #    or a drop taller than this
     sample_edge_stop: float = 0.15     # m, and stops this far in front of it
@@ -300,7 +320,7 @@ class MPCConfig:
                                        #    what staying does: the rise waits
                                        #    until the robot is moving (about
                                        #    4 s in `transition`)
-    sample_split: bool = False         # a third input: a hub torque added on
+    sample_split: bool = True          # a third input: a hub torque added on
                                        #    the left and taken on the right,
                                        #    so that the two clusters can turn
                                        #    opposite ways, a change of stance
@@ -308,6 +328,10 @@ class MPCConfig:
                                        #    is offered beside the swing
                                        #    (`sample_primitives`) and the cost
                                        #    picks.  Not with sample_refine
+                                       #    (set it false there).  With it
+                                       #    the sampler's flat sweep is 40/40
+                                       #    and its terrain sweep 80/80, and
+                                       #    it stands upright on one pair
     sample_split_time: float = 0.4     # s the move takes (each hub 60 deg)
     sample_split_settle: float = 0.5   # s after a move before the next may
                                        #    start

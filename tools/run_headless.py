@@ -34,6 +34,7 @@ Groups:            all (flat + stairs), flat, terrain
 To record data:    mixed          the random terrain, driven for 40 s with
                                   speeds, stops, pushes and mode changes
                                   drawn from the seed; it only must not fall
+                   roam           the same on flat ground
 
 A terrain scenario succeeds when the robot has not fallen, stands where the
 scenario ends (on the top in a stance, not astride its riser; or back on
@@ -103,9 +104,10 @@ SHIFT = 'shift'
 # Not a test: a random terrain driven with commands, pushes and mode
 # changes drawn from the seed, to record training data on (--record).
 MIXED = 'mixed'
+ROAM = 'roam'       # the same commands on flat ground
 # Scenarios whose start mode follows --mode.
 MODE_ARG = ('stairs', 'stairs_updown', 'stairs_down', 'curb', 'rampstairs',
-            'course', 'random', MIXED)
+            'course', 'random', MIXED, ROAM)
 # Controllers that read the simulator's state and are told a goal
 # (controllers/control_sampling.py: GoalDrivenController).
 GOAL_DRIVEN = ('sampling', 'policy', 'dagger')
@@ -123,7 +125,7 @@ def setup_terrain(cfg, scenario, height=None, slope=None):
     hold_d    forward distance at which to stop for 2 s (ramps), or None.
     """
     t = cfg.terrain
-    preset = ('flat' if scenario in FLAT + [SHIFT] else
+    preset = ('flat' if scenario in FLAT + [SHIFT, ROAM] else
               'ramp' if scenario in ('ramp4', 'ramp2') else
               'random' if scenario == MIXED else scenario)
     try:
@@ -184,7 +186,7 @@ def default_duration(scenario, speed, cfg, base):
         t = cfg.terrain
         dist = t.ramp_start_x + 2.0 * t.ramp_length + t.ramp_plateau_length + 0.6
         return max(base, 5.0 + 1.3 * dist / v)
-    if scenario == MIXED:
+    if scenario in (MIXED, ROAM):
         return max(base, 40.0)
     if scenario == SHIFT:
         return max(base, 11.0)
@@ -282,6 +284,7 @@ def save_record(path, ctrl, cfg, meta):
     except (OSError, subprocess.SubprocessError):
         commit = ''
     meta = dict(meta, commit=commit, controller=cfg.sim.controller,
+                nominal=cfg.mpc.sample_nominal,
                 terrain=dataclasses.asdict(cfg.terrain),
                 u_max=[float(v) for v in ctrl.label_max])
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -364,7 +367,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         events += [(1.5, do_push(push_ns, 0.05))]
     elif scenario in TERRAIN:
         events += [(1.0, lambda t: set_v(speed))]
-    elif scenario == MIXED:
+    elif scenario in (MIXED, ROAM):
         events += mixed_events(
             np.random.default_rng(int(np.random.randint(2 ** 31))),
             duration, speed, set_v, do_push, robot.toggle_drive_mode)

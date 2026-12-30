@@ -717,6 +717,135 @@ class Servo:
                        - self.kd_s * f['psi_dot'], -room, room)
 
 
+SRC_PLAN, SRC_LAW = 0, 4    # who drives, with `mpc.sample_nominal = 'on'`
+                            # (1 to 3 are the iLQG polish's, ilqg.py)
+
+
+class NominalLaw:
+    """
+    The linear law the MPC (control_mpc.py) reduces to on level ground
+    while none of its limits is active: the same planar model
+    (mpc_plant.PlanarPlant), the same weights (`q_diag`, `r_diag`, and
+    the penalty `rd_diag` on the change of the inputs), solved once for
+    an endless horizon.  With the MPC's state
+
+      z = [s, s_dot, theta, theta_dot, lam, lam_dot]
+
+    (s the grounded wheel's position, lam the leg angle from it to the
+    hub; resting on two wheel pairs the leg is locked and the last two
+    are left out) the inputs change by
+
+      u - u_last = -K_z (z - z_ref) - K_u (u_last - u_eq)
+
+    every `sample_fb_period`.  It is deterministic and smooth, which the
+    sampler's plans are not; it knows nothing of edges or of a change of
+    stance.  One gain for each stance, picked by where the clusters
+    stand (`four_wd`).
+    """
+
+    def __init__(self, pm: PlannerModel, config, u_max, period: float):
+        from scipy import linalg as la
+        from .mpc_plant import (ContactMode, PlanarPlant, PlantParams,
+                                discretize)
+        m = config.mpc
+        self.pm = pm
+        self.u_max = np.asarray(u_max, float)[:2]
+        self.R_c = float(config.robot.triplet_radius)
+        params = PlantParams.from_config(config)
+        plant = PlanarPlant(params)
+        # The MPC's weights are per stage of `dt_pred`; per period of this
+        # law the penalty on a change of input grows with the square of
+        # the ratio (the same rate of change is a smaller step).
+        ratio = float(m.dt_pred) / period
+        Q = np.diag(np.asarray(m.q_diag, float))
+        R = np.diag(np.asarray(m.r_diag, float))
+        Rd = np.diag(np.asarray(m.rd_diag, float)) * ratio ** 2
+        self.lam_ref = float(plant.equilibrium_leg_angle(0.0))
+        self.tip = float(m.tipping_safety) * params.tipping_torque
+        self.kappa = params.z_w4 / params.r
+        self.K, self.u_eq = {}, {}
+        for four, mode, idx, lam0 in (
+                (True, ContactMode.FOUR_WD, [0, 1, 2, 3], 0.0),
+                (False, ContactMode.SINGLE_CONTACT, list(range(6)),
+                 self.lam_ref)):
+            A, B, c = plant.linearize(mode, lam0, 0.0)
+            Ad, Bd, cd = discretize(A, B, c, period)
+            n = len(idx)
+            A_r, B_r = Ad[np.ix_(idx, idx)], Bd[idx, :]
+            # The input that holds the reference still.
+            z_ref = np.zeros(6)
+            z_ref[4] = lam0
+            rows = [i for i in (1, 3, 5) if i in idx]
+            rhs = (z_ref - Ad @ z_ref - cd)[rows]
+            u_eq, *_ = np.linalg.lstsq(Bd[rows, :], rhs, rcond=None)
+            # State [z, u_last], input the change of u.
+            Aa = np.block([[A_r, B_r], [np.zeros((2, n)), np.eye(2)]])
+            Ba = np.vstack([B_r, np.eye(2)])
+            Qa = np.block([[Q[np.ix_(idx, idx)], np.zeros((n, 2))],
+                           [np.zeros((2, n)), R]])
+            Sa = np.vstack([np.zeros((n, 2)), R])
+            Ra = R + Rd
+            P = la.solve_discrete_are(Aa, Ba, Qa, Ra, s=Sa)
+            K = np.linalg.solve(Ra + Ba.T @ P @ Ba, Ba.T @ P @ Aa + Sa.T)
+            Kz = np.zeros((2, 6))
+            Kz[:, idx] = K[:, :n]
+            self.K[four] = (Kz, K[:, n:])
+            self.u_eq[four] = u_eq
+        self.goal = 0.0                # where s is asked to be now
+        self.v = 0.0                   # and how fast that moves
+
+    def leg(self, f):
+        """The leg angle and its rate from features f: the mean of the two
+        sides', each from its own cluster (after a split move the two
+        stand 120 deg apart, which is the same stance).  Sides read more
+        than 90 deg apart straddle the wrap at the tie of two wheel
+        pairs, a few degrees apart; their mean is taken round it, as the
+        MPC does."""
+        third = 2.0 * math.pi / 3.0
+
+        def wrap(x):
+            return (x + math.pi / 3.0) % third - math.pi / 3.0
+        lam_l = -wrap(f['c'] + f['psi'] + math.pi / 3.0)
+        lam_r = -wrap(f['c'] - f['psi'] + math.pi / 3.0)
+        lam = np.where(np.abs(lam_l - lam_r) > 0.5 * math.pi,
+                       lam_l + 0.5 * wrap(lam_r - lam_l),
+                       0.5 * (lam_l + lam_r))
+        return lam, -f['c_dot']
+
+    def stance(self, state) -> bool:
+        """True where the clusters stand nearer to resting on two wheel
+        pairs than to standing on one."""
+        lam, _ = self.leg(self.pm.features(state))
+        return abs(float(lam)) > math.pi / 6.0
+
+    def torques(self, states, u_last, four_wd: bool, tau=0.0):
+        """Inputs (..., 2) for states (..., nstate), the inputs applied
+        before (..., 2), `tau` seconds after the reference was set."""
+        f = self.pm.features(states)
+        if four_wd:
+            lam = lam_dot = np.zeros_like(f['d'])
+            lam_ref = 0.0
+        else:
+            lam, lam_dot = self.leg(f)
+            lam_ref = self.lam_ref
+        s = f['d'] - self.R_c * np.sin(lam)
+        s_dot = f['d_dot'] - self.R_c * np.cos(lam) * lam_dot
+        z = np.stack([s - (self.goal + self.v * tau), s_dot - self.v,
+                      f['theta'], f['theta_dot'], lam - lam_ref, lam_dot],
+                     axis=-1)
+        Kz, Ku = self.K[four_wd]
+        u_eq = self.u_eq[four_wd]
+        u_last = np.asarray(u_last, float)[..., :2]
+        u = u_last - z @ Kz.T - (u_last - u_eq) @ Ku.T
+        u = np.clip(u, -self.u_max, self.u_max)
+        if four_wd:
+            # What the two ground contacts can react (the MPC's tipping row).
+            lim = self.tip - self.kappa * np.abs(u[..., 0])
+            u[..., 1] = np.clip(u[..., 1], -np.maximum(lim, 0.0),
+                                np.maximum(lim, 0.0))
+        return u
+
+
 # ============================================================================
 # Predictive sampling
 # ============================================================================
@@ -769,6 +898,17 @@ class PredictiveSampler:
             which = (i // len(ladder)) % 3       # both, drive only, hub only
             self.mask = np.stack([which != 2, which != 1], axis=1).astype(float)
         self.scale = 1.0               # on the noise (see the controller)
+        # `mpc.sample_nominal = 'on'` (set by the controller): one
+        # candidate is NominalLaw for the whole horizon, and it drives
+        # unless the best plan is cheaper by more than the margin.
+        self.law = None
+        self.law_margin = float(m.sample_nominal_margin)
+        self.law_floor = float(m.sample_nominal_floor)
+        self.law_ok = True             # the law may drive (the controller
+                                       # withholds it during a split move)
+        self.law_four = True           # the stance its gain is for
+        self.u_now = np.zeros(2)       # the inputs applied at the replan
+        self._law_row = None           # its row in the rollouts under way
         if feedback:
             # The plan is [u_ff, phi_ref]: the hub angle has no bound.
             self.sigma = np.array(m.sample_fb_noise, float)
@@ -788,6 +928,9 @@ class PredictiveSampler:
         self.want_split = False            # the last plan's best starts a
                                            # split move
         self.t0 = 0.0                      # time of the plan's first knot
+        self.on_law = False                # the law drives, not the plan
+        self.law_cost = float('nan')       # its rollout's cost
+        self.plan_cost = float('nan')      # and the best plan's
         self.best_cost = float('nan')
         self.last_ms = 0.0
         self.plans = 0
@@ -803,12 +946,14 @@ class PredictiveSampler:
         same plan several times)."""
         return dict(P=self.P.copy(), t0=self.t0, plans=self.plans,
                     best_cost=self.best_cost, scale=self.scale,
+                    on_law=self.on_law,
                     rng=self.rng.bit_generator.state)
 
     def set_state(self, st: dict) -> None:
         self.P = st['P'].copy()
         self.t0, self.plans = st['t0'], st['plans']
         self.best_cost, self.scale = st['best_cost'], st['scale']
+        self.on_law = st.get('on_law', False)
         self.rng.bit_generator.state = st['rng']
 
     def _spline(self, P, t):
@@ -853,7 +998,18 @@ class PredictiveSampler:
             if adjust is not None:
                 aj = np.clip(aj + adjust(j, x0, uj), -self.a_max, self.a_max)
                 used.append(aj)
+            u_last = uj
             uj = self.servo.torques(x0, aj)
+            if self._law_row is not None:
+                # This row is the linear law, not the plan's feedback.
+                r = self._law_row
+                ul = self.law.torques(
+                    x0[r], self.u_now if u_last is None else u_last[r, :2],
+                    self.law_four, tau=j * pm.dt)
+                uj[r, :2] = ul
+                if pm.split:
+                    uj[r, 2] = self.servo.split_torque(
+                        pm.features(x0[r]), aj[r, 2], ul[1])
             piece, _ = self.pool.rollout(
                 pm.model, self.datas, x0,
                 np.repeat(pm.controls(uj)[:, None, :], k, axis=1))
@@ -934,6 +1090,10 @@ class PredictiveSampler:
         next plan is then given it in `now`."""
         tic = time.perf_counter()
         state = np.asarray(state, float)
+        if self.pm.split and split is None:
+            raise ValueError('with mpc.sample_split a plan needs the split '
+                             'setpoints (`split`); set it false to run the '
+                             'sampler alone')
         if self.servo is not None and self.plans == 0:
             # Start holding the hub where it is.
             self.P[:, 1] = float(self.pm.features(state)['phi'])
@@ -962,6 +1122,10 @@ class PredictiveSampler:
             if split is not None and split[1] is not None:
                 go = self.N - 1                   # the plan itself, started
                 cand[go] = self.P
+            row = None
+            if self.law is not None:
+                row = self.N - 2                  # the linear law
+                cand[row] = self.P                # (its setpoints are not used)
             cand = np.clip(cand, -self.a_max, self.a_max)
             a = self._spline(cand, self.t_steps)
             if swings is not None:
@@ -971,12 +1135,35 @@ class PredictiveSampler:
                 if go is not None:
                     third[go] = split[1]
                 a = np.concatenate([a, third[..., None]], axis=-1)
-            states, u = self.roll(state, a)
+            self._law_row = row
+            try:
+                states, u = self.roll(state, a)
+            finally:
+                self._law_row = None
             costs = cost(states, u)
+            if row is not None:
+                self.law_cost = float(costs[row])
+                costs = costs.copy()
+                costs[row] = np.inf               # the plan is the best plan
             best = int(np.argmin(costs))
             self.P = cand[best]
-            self.best_cost = float(costs[best])
+            self.best_cost = self.plan_cost = float(costs[best])
             self.want_split = go is not None and best == go
+            if row is not None:
+                # The law drives unless the plan is cheaper by more than
+                # the margin; it takes over again at half of that.
+                gain = self.law_cost - self.plan_cost
+                need = max(self.law_margin * self.law_cost, self.law_floor)
+                if not self.law_ok or not np.isfinite(self.law_cost):
+                    self.on_law = False
+                elif self.on_law:
+                    self.on_law = gain <= need
+                else:
+                    self.on_law = gain <= 0.5 * need
+                if self.on_law:
+                    self.best_cost = self.law_cost
+                    self.want_split = False
+                self.src = SRC_LAW if self.on_law else SRC_PLAN
         self.last_ms = (time.perf_counter() - tic) * 1e3
         self.total_ms += self.last_ms
         self.plans += 1

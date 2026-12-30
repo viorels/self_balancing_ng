@@ -122,6 +122,8 @@ def build(args, seed):
     np.random.seed(seed)
     cfg = H.build_config(dict(controller='mpc', noise=1, flip=1,
                               sets=list(args.set)))
+    # The sampler alone: nobody here owns the split move's setpoint.
+    cfg.mpc.sample_split = False
     t = cfg.terrain
     t.terrain_type = 'box_stairs'
     t.stair_num_steps = args.steps

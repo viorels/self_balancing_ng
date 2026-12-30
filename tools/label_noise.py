@@ -104,9 +104,17 @@ def drive(cfg, name: str, repeats: int, every: float, rows: dict):
 
     def applied(t, state):
         a = sampler.action(t)
-        return a if sampler.servo is None else sampler.servo.torques(state, a)
+        if sampler.servo is None:
+            return a
+        if sampler.law is not None and sampler.on_law:
+            # `mpc.sample_nominal=on` and the linear law drives.
+            return ctrl.law.torques(state, ctrl.u, ctrl.law.stance(state))
+        if ctrl.pm.split:
+            # The split's setpoint is the controller's, not the plan's.
+            a = np.append(a, ctrl.split_ref(t))
+        return sampler.servo.torques(state, a)[:len(u_max)]
 
-    def plan(t, state, cost, iterations=1):
+    def plan(t, state, cost, iterations=1, **kw):
         """The controller's replan, with the repeated questions before it
         at a snapshot."""
         if t >= snap['next'] and sampler.plans > 0:
@@ -116,12 +124,12 @@ def drive(cfg, name: str, repeats: int, every: float, rows: dict):
             for m in range(repeats):
                 sampler.set_state(st)
                 sampler.rng = np.random.default_rng(10_000 + m)
-                cs.append(asked(t, state, cost, iterations))
+                cs.append(asked(t, state, cost, iterations, **kw))
                 us.append(applied(t, state) / u_max)
             sampler.rng = np.random.default_rng(0)
             sampler.set_state(st)
             snap['last'] = (np.std(us, axis=0), float(np.mean(cs)))
-        return asked(t, state, cost, iterations)
+        return asked(t, state, cost, iterations, **kw)
 
     sampler.plan = plan
     dt = cfg.sim.timestep
@@ -145,7 +153,7 @@ def drive(cfg, name: str, repeats: int, every: float, rows: dict):
         r = regime(ctrl, d)
         row = rows.setdefault(r, dict(spread=[], step=[], pitch=[], cost=[],
                                       ms=[]))
-        u = np.array(ctrl.u) / u_max
+        u = np.array(ctrl.u)[:len(u_max)] / u_max
         if prev is not None and prev[0] == r:
             row['step'].append(u - prev[1])
         prev = (r, u)

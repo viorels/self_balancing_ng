@@ -47,7 +47,7 @@ from robot_state import DriveMode
 
 from .base import BalanceControllerBase, StateReference
 from .policy_obs import observe
-from .sampling_planner import (SPLIT_STEP, DriveCost, PlannerModel,
+from .sampling_planner import (SPLIT_STEP, DriveCost, NominalLaw, PlannerModel,
                                PredictiveSampler, Servo, SideSync, split_ramp,
                                torque_limits)
 
@@ -142,6 +142,7 @@ class GoalDrivenController(BalanceControllerBase):
         self.by_teacher = True
         self._trip_L = self._trip_R = 0.0
         self._v_ref = 0.0
+        self._goal_speed = 0.0         # how fast the goal is moving
         self._split_rest = 0.0         # the split setpoint between moves
         self._split_t0 = None          # when the move that is on started
         self._split_free = -math.inf   # no new move before this time
@@ -314,6 +315,7 @@ class GoalDrivenController(BalanceControllerBase):
         held = not (lo < self.goal + step < hi)
         self._v_ref = 0.0 if (arrived or held) else math.copysign(rate, step) \
             if step != 0.0 else 0.0
+        self._goal_speed = (goal - self.goal) / T if T > 0.0 else 0.0
         self.goal = goal
         return lo, hi
 
@@ -410,12 +412,28 @@ class SamplingBalanceController(GoalDrivenController):
         self.noise_stall = float(m.sample_noise_stall)
         self.w_stance = float(m.sample_w_stance)
         self.stall_time = float(m.sample_stall_time)
+        if m.sample_nominal not in ('off', 'only', 'on'):
+            raise ValueError(f"unknown mpc.sample_nominal '{m.sample_nominal}'")
+        if m.sample_nominal != 'off' and m.sample_refine not in ('', 'none'):
+            raise ValueError('mpc.sample_nominal is not built into '
+                             f"mpc.sample_refine '{m.sample_refine}'")
+        self.nominal = m.sample_nominal
+        self.law_every = max(1, int(m.sample_nominal_every))
+        self.law = None
+        if self.nominal != 'off':
+            if self.sampler.servo is None:
+                raise ValueError('mpc.sample_nominal needs mpc.sample_feedback')
+            self.law = NominalLaw(self.pm, config, self.u_max,
+                                  self.sampler.servo.period)
+            if self.nominal == 'on':
+                self.sampler.law = self.law
         self.reset()
 
     def reset(self):
         super().reset()
         self.sampler.reset()
         self._mark = (0.0, -math.inf)   # (position, time) of the last progress
+        self._law_skip = 0              # replans left without a search
         self.max_plan_ms = 0.0
 
     def get_telemetry(self) -> dict:
@@ -445,6 +463,8 @@ class SamplingBalanceController(GoalDrivenController):
         return 1.0
 
     def _on_plan(self, sim_time, s, bal, com, limits) -> None:
+        if self.nominal == 'only':
+            return
         self.cost.set(self.goal, self._v_ref, self.rest4, limits)
         if self.du_applied:
             self.cost.u_prev = np.array(self.u, float)
@@ -469,7 +489,7 @@ class SamplingBalanceController(GoalDrivenController):
         self.sampler.anchored = pending
         if self.noise_adapt:
             self.sampler.scale = self._noise_scale(com, sim_time)
-        split = None
+        more = {}
         if self.pm.split:
             # The split setpoint over the horizon as it stands, and with a
             # move started now, where one may start (`split_allowed`).
@@ -478,11 +498,28 @@ class SamplingBalanceController(GoalDrivenController):
             if self.split_allowed(sim_time, s):
                 start = split_ramp(times, self._split_rest, sim_time,
                                    self.split_time)
-            split = (self.split_ref(times), start)
+            more['split'] = (self.split_ref(times), start)
+        if self.nominal == 'on':
+            # The law as a candidate: from the inputs applied now, in the
+            # stance the clusters stand in, towards the goal as it moves.
+            self.law.goal, self.law.v = self.goal, self._goal_speed
+            self.sampler.u_now = np.array(self.u[:2], float)
+            self.sampler.law_four = self.law.stance(s)
+            # It knows nothing of edges or of a change of stance: it is
+            # on offer on open floor, in the stance asked, between moves.
+            self.sampler.law_ok = (self._split_t0 is None and clear
+                                   and on_two == self.rest4)
+            # While it drives and stays on offer there is little to
+            # find: search only every `sample_nominal_every`-th time.
+            if self.sampler.on_law and self.sampler.law_ok \
+                    and self._law_skip > 0:
+                self._law_skip -= 1
+                return
+            self._law_skip = self.law_every - 1
         first = self.sampler.plans == 0
         self.sampler.plan(sim_time, s, self.cost,
                           iterations=self.first_iters if first
-                          else self.iters, split=split)
+                          else self.iters, **more)
         self.max_plan_ms = max(self.max_plan_ms, self.sampler.last_ms)
 
     def _act(self, sim_time, s) -> bool:
@@ -490,6 +527,21 @@ class SamplingBalanceController(GoalDrivenController):
         if servo is None:
             self.a = np.array(self.sampler.action(sim_time))
             self.u = self.u_label = self.a.copy()
+            return True
+        if self.nominal == 'only':
+            if sim_time < self._next_fb - 1e-9:
+                return False
+            # The linear law alone, in the stance the clusters stand in.
+            law = self.law
+            law.goal, law.v = self.goal, self._goal_speed
+            u = law.torques(s, self.u, law.stance(s))
+            if self.pm.split:
+                u_s = servo.split_torque(self.pm.features(s),
+                                         self.split_ref(sim_time), u[1])
+                u = np.append(u, float(u_s))
+            self.u = u
+            self.u_label = u.copy()
+            self._next_fb = sim_time + servo.period
             return True
         if sim_time >= self._next_fb - 1e-9:
             # The feedback of the plan, on the state as it is now; its
@@ -506,7 +558,18 @@ class SamplingBalanceController(GoalDrivenController):
                               and abs(off) > SPLIT_NEAR)
                 a = np.append(a, float(self.split_ref(sim_time)))
             self.a = a
+            u_last = self.u
             self.u = servo.torques(s, self.a)
+            if self.nominal == 'on' and self.sampler.on_law \
+                    and self._split_t0 is None:
+                # The law drives: its torques on the state as it is.
+                law = self.law
+                law.goal, law.v = self.goal, self._goal_speed
+                u = law.torques(s, u_last, law.stance(s))
+                self.u[:2] = u
+                if self.pm.split:
+                    self.u[2] = float(servo.split_torque(
+                        self.pm.features(s), self.a[2], u[1]))
             self.u_label = self.u.copy()
             if self.pm.split:
                 self.u_label[2] = float(on)
