@@ -23,8 +23,9 @@ Terrain scenarios: stairs         configured box stairs, hold the top
                                   (hold_err: position error when it ends),
                                   plateau, down
                    rampstairs     ramp up to a plateau, then the stairs
-                   course         ramp, curb with a drop behind it, stairs up
-                                  and down, in one line
+                   course         20 deg ramp, 10 cm curb with a drop behind
+                                  it, four 12 cm steps up and down, in one
+                                  line (terrain.course_* in config.py)
                    random         a seeded mix of risers, drops, ramps and
                                   short staircases (--terrain-seed N; in a
                                   sweep the run's seed; --height: tallest
@@ -35,6 +36,13 @@ To record data:    mixed          the random terrain, driven for 40 s with
                                   speeds, stops, pushes and mode changes
                                   drawn from the seed; it only must not fall
                    roam           the same on flat ground
+                   surge          flat ground, 20 s: the command jumps every
+                                  1 to 2.5 s between rest, --speed forward,
+                                  half of it backward and speeds in between
+                                  (hard acceleration and braking); it only
+                                  must not fall.  `turn` in the reports is
+                                  the furthest a cluster turned from where
+                                  it started (120 deg: it flipped once)
 
 A terrain scenario succeeds when the robot has not fallen, stands where the
 scenario ends (on the top in a stance, not astride its riser; or back on
@@ -105,9 +113,10 @@ SHIFT = 'shift'
 # changes drawn from the seed, to record training data on (--record).
 MIXED = 'mixed'
 ROAM = 'roam'       # the same commands on flat ground
+SURGE = 'surge'     # flat ground, hard acceleration and braking
 # Scenarios whose start mode follows --mode.
 MODE_ARG = ('stairs', 'stairs_updown', 'stairs_down', 'curb', 'rampstairs',
-            'course', 'random', MIXED, ROAM)
+            'course', 'random', MIXED, ROAM, SURGE)
 # Controllers that read the simulator's state and are told a goal
 # (controllers/control_sampling.py: GoalDrivenController).
 GOAL_DRIVEN = ('sampling', 'policy', 'dagger')
@@ -125,7 +134,7 @@ def setup_terrain(cfg, scenario, height=None, slope=None):
     hold_d    forward distance at which to stop for 2 s (ramps), or None.
     """
     t = cfg.terrain
-    preset = ('flat' if scenario in FLAT + [SHIFT, ROAM] else
+    preset = ('flat' if scenario in FLAT + [SHIFT, ROAM, SURGE] else
               'ramp' if scenario in ('ramp4', 'ramp2') else
               'random' if scenario == MIXED else scenario)
     try:
@@ -176,6 +185,7 @@ def default_duration(scenario, speed, cfg, base):
     if scenario == 'course':
         # Curb up and down, n steps up and n down, and the way between.
         length = terrain_profile(cfg)[-2][0]
+        n = cfg.terrain.course_stair_steps
         return max(base, 14.0 + 10.0 * (2 + 2 * n) + 2.0 * length / v)
     if scenario == 'random':
         prof = terrain_profile(cfg)
@@ -188,6 +198,8 @@ def default_duration(scenario, speed, cfg, base):
         return max(base, 5.0 + 1.3 * dist / v)
     if scenario in (MIXED, ROAM):
         return max(base, 40.0)
+    if scenario == SURGE:
+        return max(base, 20.0)
     if scenario == SHIFT:
         return max(base, 11.0)
     return base
@@ -269,6 +281,20 @@ def mixed_events(rng, duration, speed, set_v, do_push, toggle):
             events.append((t, lambda t: toggle()))
 
 
+def surge_events(rng, duration, speed, set_v):
+    """Events of the `surge` scenario: from 1 s on the command jumps every
+    1 to 2.5 s: to rest, to `speed`, to half of it backward, or to a
+    forward speed in between."""
+    events, t = [], 1.0
+    while t < duration - 1.0:
+        v = float(rng.choice([0.0, speed, -0.5 * speed,
+                              speed * rng.uniform(0.3, 1.0)],
+                             p=[0.3, 0.35, 0.15, 0.2]))
+        events.append((t, lambda t, v=v: set_v(v)))
+        t += float(rng.uniform(1.0, 2.5))
+    return events
+
+
 def save_record(path, ctrl, cfg, meta):
     """Write a controller's record (GoalDrivenController.recording) as one
     .npz: its arrays, the terrain profile, and `meta` (JSON) with what is
@@ -285,6 +311,7 @@ def save_record(path, ctrl, cfg, meta):
         commit = ''
     meta = dict(meta, commit=commit, controller=cfg.sim.controller,
                 nominal=cfg.mpc.sample_nominal,
+                anchor=bool(cfg.mpc.sample_edge_anchor),
                 terrain=dataclasses.asdict(cfg.terrain),
                 u_max=[float(v) for v in ctrl.label_max])
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -297,6 +324,9 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         mode='2wd', log_dt=0.1, height=None, slope=None, friction=None,
         mass_scale=1.0, record=None, meta=None):
     events = []          # (time, callable)
+    # Drawn before the controller exists, so that every controller is
+    # given the same commands for a seed.
+    surge_seed = int(np.random.randint(2 ** 31)) if scenario == SURGE else 0
     triplet0 = 0.0
     if scenario in ('balance2', 'drive2', 'push2', 'flip', 'ramp2') or \
             (scenario in MODE_ARG and mode == '2wd'):
@@ -325,6 +355,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
     push_until = -1.0
     v_cmd_now = 0.0      # the velocity command in force
     cmd_travel = 0.0     # distance the robot has been commanded to drive
+    trip0, turn = None, 0.0   # cluster angles at the start; furthest turn
 
     def set_v(v):
         nonlocal v_cmd_now
@@ -371,6 +402,9 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         events += mixed_events(
             np.random.default_rng(int(np.random.randint(2 ** 31))),
             duration, speed, set_v, do_push, robot.toggle_drive_mode)
+    elif scenario == SURGE:
+        events += surge_events(np.random.default_rng(surge_seed),
+                               duration, speed, set_v)
 
     stand = cfg.robot.wheel_radius + cfg.robot.triplet_radius
 
@@ -446,6 +480,10 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         ticks += 1
 
         s = robot.state
+        if trip0 is None:
+            trip0 = (s.triplet_angle_L, s.triplet_angle_R)
+        turn = max(turn, abs(s.triplet_angle_L - trip0[0]),
+                   abs(s.triplet_angle_R - trip0[1]))
         if goal is not None and goal[0] == 'over' and not been_over:
             d_now = -float(data.qpos[0])
             been_over = d_now >= goal[1] and \
@@ -582,6 +620,7 @@ def run(cfg, scenario, duration, verbose=False, push_ns=3.0, speed=0.4,
         'flip_phase_end': tel.get('flip_phase', -1),
         'trip_L_deg': math.degrees(robot.state.triplet_angle_L),
         'trip_R_deg': math.degrees(robot.state.triplet_angle_R),
+        'turn_deg': math.degrees(turn),
         'min_x': min_x,
         'max_z': max_z,
     }
@@ -698,6 +737,7 @@ def sweep(names, base, seeds, speeds, modes, jobs):
                   f"{r['scenario']:13s} {r['mode']:3s} v={r['speed']:.1f} "
                   f"seed={r['seed']} t={r['t_end']:.1f}s d={r['d_final']:+.2f}m "
                   f"ends={r['stance']} pitch={r['peak_pitch_deg']:.0f}deg "
+                  f"turn={r['turn_deg']:.0f}deg "
                   f"({time.perf_counter() - t0:.0f} s)",
                   file=sys.stderr, flush=True)
     results.sort(key=lambda r: (r['scenario'], r['mode'], r['speed'], r['seed']))
@@ -708,7 +748,7 @@ def sweep(names, base, seeds, speeds, modes, jobs):
           f"{'miss':>5s} {'peak_pitch':>10s} {'pitch_rms':>9s} "
           f"{'manoeuvres':>10s} {'flips':>5s} "
           f"{'qp_fails':>8s} {'pos_rms':>7s} {'hold_err':>8s} {'step_s':>6s} "
-          f"{'time_s':>6s}")
+          f"{'time_s':>6s} {'turn':>5s}")
     tot_ok = tot = 0
     for (name, mode, speed), rs in groups.items():
         n = len(rs)
@@ -726,7 +766,8 @@ def sweep(names, base, seeds, speeds, modes, jobs):
               f"{np.mean([r['pos_err_rms'] for r in rs]):7.3f} "
               f"{np.mean([r['hold_err'] for r in rs]):8.3f} "
               f"{np.mean([r['step_s'] for r in rs if r['step_s'] > 0] or [0.0]):6.1f} "
-              f"{np.mean([r['t_end'] for r in rs if r['success']] or [0.0]):6.1f}")
+              f"{np.mean([r['t_end'] for r in rs if r['success']] or [0.0]):6.1f} "
+              f"{np.max([r['turn_deg'] for r in rs]):5.0f}")
     print(f"total {tot_ok}/{tot} ({100.0 * tot_ok / max(tot, 1):.0f}%) "
           f"in {time.perf_counter() - t0:.0f} s wall")
     return tot_ok == tot
@@ -814,6 +855,7 @@ def main():
               f"yaw={res['yaw_rate_mean']:+.2f} solve_max={res['solve_max_ms']:.2f}ms "
               f"fails={res['solve_fail']:.0f} flip={res['flip_phase_end']:.0f} "
               f"trip=({res['trip_L_deg']:.0f},{res['trip_R_deg']:.0f}) "
+              f"turn={res['turn_deg']:.0f}deg "
               f"rt={res['realtime_x']:.1f}x")
     sys.exit(0 if ok_all else 1)
 

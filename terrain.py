@@ -10,7 +10,9 @@ Supported values:
     'ramp'        — inclined plane up to a plateau (and optionally down again)
     'ramp_stairs' — ramp up to a plateau, then box stairs up from it
     'course'      — ramp up and down, a curb with a drop behind it, then
-                    stairs up and down, in one line
+                    stairs up and down, in one line; the ramp and the
+                    stairs are its own (`course_*`: 20 deg, four steps of
+                    12 cm), harder than the single-feature terrains
     'random'      — a seeded mix of risers, drops, ramps and short
                     staircases with level ground between them
 
@@ -144,6 +146,7 @@ def apply_preset(config, name, height=None, slope=None):
 
     height   riser height (m) of every step, default: as configured
     slope    ramp angle (deg), default: as configured
+    (on the course: of its stairs and its ramp too)
 
     Returns the forward distance from the world origin at which the robot
     should be spawned (non-zero only where it starts on top of something).
@@ -184,6 +187,10 @@ def apply_preset(config, name, height=None, slope=None):
     elif name == 'course':
         t.terrain_type = 'course'
         t.stair_top_length = max(t.stair_top_length, 0.6)
+        if height is not None:
+            t.course_stair_height = height
+        if slope is not None:
+            t.course_ramp_angle_deg = slope
     elif name == 'random':
         t.terrain_type = 'random'
         if height is not None:
@@ -428,8 +435,9 @@ def _build_profile(config, forward=True):
         # Ramp up and down, a curb with a drop behind it, stairs up and
         # down.  Level ground of `course_gap` separates the features (the
         # 4WD to 2WD shift before a step needs it).
-        a = math.radians(t.ramp_angle_deg)
-        n = t.stair_num_steps
+        a = math.radians(t.course_ramp_angle_deg)
+        n = t.course_stair_steps
+        riser = t.course_stair_height
         b.flat(t.ramp_start_x)
         b.ramp(a, t.ramp_length)
         b.flat(t.ramp_plateau_length)
@@ -440,11 +448,11 @@ def _build_profile(config, forward=True):
         b.step(-height)
         b.flat(t.course_gap)
         for i in range(n):
-            b.step(height)
+            b.step(riser)
             b.flat(t.stair_step_depth
                    + (max(t.stair_top_length, 0.6) if i == n - 1 else 0.0))
         for i in range(n):
-            b.step(-height)
+            b.step(-riser)
             if i < n - 1:
                 b.flat(t.stair_step_depth)
     elif kind == 'random':

@@ -37,6 +37,7 @@ class PolicyBalanceController(GoalDrivenController):
             raise ValueError("the 'policy' controller needs mpc.policy_path")
         self.policy = Policy.load(config.mpc.policy_path)
         config.mpc.sample_split = self.policy.split
+        config.mpc.sample_edge_anchor = self.policy.anchor
         super().__init__(config)
         self.period = float(config.mpc.sample_fb_period)
         self.reset()

@@ -426,8 +426,8 @@ and `curb` from 2WD, seed 0).
 |---|-------|-------|
 | 1 | Label quality: `tools/label_noise.py` | Built and run on the laptop (one seed) |
 | 2 | iLQG polish: `controllers/ilqg.py`, `mpc.sample_refine=ilqg` | Built; its model checks out against rollouts. With a light continuity term it gives the smoothest labels that still climb, at 4 times the cost; the posture gate is missed and nothing is swept |
-| 3 | Dataset: recorder, `mixed` scenario, `--record` | Rounds 0 and 1 on the pod (560 runs, 152 minutes), rounds 2 and 3 on the laptop (99 flat runs, 13 minutes) from the teacher with the heading read right and `sample_w_stance`, rounds 4 and 5 on the laptop (70 flat runs, 10 minutes) from the teacher with `sample_split` |
-| 4 | Student: inputs, network, `policy` and `dagger` controllers | After round 5 (the split teacher), two trainings: `transition` 10/10 both, rising in 0.16 s as the teacher does (2.5 s after round 3); flat 40/40 both; terrain 78/80 and 75/80 (round 3: 73 and 78). A change of stance asked while driving is taken by one of the two and never by the other |
+| 3 | Dataset: recorder, `mixed` scenario, `--record` | Rounds 0 and 1 on the pod (560 runs, 152 minutes), rounds 2 and 3 on the laptop (99 flat runs, 13 minutes) from the teacher with the heading read right and `sample_w_stance`, rounds 4 and 5 on the laptop (70 flat runs, 10 minutes) from the teacher with `sample_split`; rounds c0 and c1 on the laptop and t0, t1 and d1 on the pod (30 and 31 December) from the calm teacher (`mpc.sample_nominal=on`), 1719 runs in all |
+| 4 | Student: inputs, network, `policy` and `dagger` controllers | After round 5 (the split teacher), two trainings: `transition` 10/10 both, rising in 0.16 s as the teacher does (2.5 s after round 3); flat 40/40 both; terrain 78/80 and 75/80 (round 3: 73 and 78). A change of stance asked while driving is taken by one of the two and never by the other. After round d1 (the calm teacher, five trainings): flat driving at the linear MPC's pitch, hard acceleration at 1.0 m/s 40/40 without a flip, terrain 72 to 79 of 80 by training seed; `data/policy_d1_s2.npz` is the one to drive |
 
 ### Stage 1: the sampler's actions as labels
 
@@ -1202,8 +1202,9 @@ Searching less is not the cause (3 falls against 2). With the law on 7
 of 50 runs fell, with it off 1 of 30: likely a real cost, not proved at
 these counts. The states at the edge look alike in the runs that fall
 and those that pass (the robot reaches the drop at up to 1 m/s either
-way). Not tried: withholding the law further from a drop than
-`sample_lead` while in 4WD. The option stays off by default.
+way). Withholding the law further from a drop than `sample_lead` while
+in 4WD was tried on 31 December and removes the falls of `stairs_down`
+(next section). The option stays off by default.
 
 **As labels** (`tools/label_noise.py --runs flat4,flat2`): the spread of
 the torques when the same state is asked again is 0 with the law
@@ -1292,18 +1293,259 @@ Commands:
         rampstairs stairs course random --controller sampling --sweep --seeds 0-4 \
         --speeds 0.4 $L
 
+### Hard acceleration, 4WD descents, and terrain with the calm teacher (31 December, laptop and pod)
+
+Why: with the gamepad `policy_c1_s1` drives calmly but sometimes flips
+its triplets violently when asked to speed up or brake hard. The round
+also takes up two of the items left on 30 December: the 4WD stair
+descents with the law on, and terrain recorded with the calm teacher.
+What is built is described in `docs/MPC_CONTROLLER.md`
+(`sample_nominal_drop`, `mpc.sample_edge_anchor`, the `surge` scenario
+and the `turn` measure). Logs: `data/law/drop/`, `data/surge/`,
+`data/t0_logs/`, `data/t1_logs/`, `data/d1_logs/`, `data/c2_student/`,
+`data/d1_student/`.
+
+**More training seeds for round c1** (5 minutes each; flat, `shift` and
+`roam` of 55 runs, terrain of 80, falls in the 10 `roam` runs):
+
+| Seed | Flat, `shift`, `roam` | Terrain | `roam` falls |
+|---|---|---|---|
+| 0 | 54/55 | 74/80 | 1 |
+| 1 | 54/55 | 78/80 | 1 |
+| 2 | 53/55 | 76/80 | 2 |
+| 3 | 53/55 | 79/80 | 2 |
+| 4 | 55/55 | 79/80 | 0 |
+
+All five are as calm on flat driving. Training seeds differ by five
+terrain runs and by two `roam` falls: `policy_c1_s4` was the one to
+drive of that round.
+
+**Hard acceleration (`surge`).** The scenario jumps the command every 1
+to 2.5 s for 20 s; `turn` is the furthest a cluster turned from its
+start (120° is one flip). At 1.0 m/s, the gamepad's limit, 10 seeds from
+each start mode, the same commands for all:
+
+| | Passes | Largest turn, 2WD / 4WD | Peak pitch, 2WD / 4WD |
+|---|---|---|---|
+| Linear MPC | 19/20 (one 4WD fall) | | |
+| The law alone (`only`) | 20/20 | 16° / 10° | 14.3° / 7.4° |
+| Calm teacher (`on`) | 20/20 | 16° / 10° | 14° / 8° |
+| `policy_c1_s1` | 20/20 | 188° / | 27° / 24° |
+
+The network flips at least once in 4 of its 10 runs from 2WD and gets
+nowhere while it does (seed 0 from 2WD: 1.9 m covered against the
+teacher's 12.3 m). The teacher does not flip. The cause is the data:
+every recording until now commanded 0.15 to 0.6 m/s, and the gamepad
+asks up to 1.0.
+
+**4WD stair descents with the law on** (the open question of 30
+December). Searching less is not the cause (seeds 5 to 14: every 10th
+replan 17/20, every replan 18/20, law off 19/20). The falls come at the
+first drop, handed to the sampler 0.4 m before it.
+`sample_nominal_drop` withholds the law, on two wheel pairs, within
+0.8 m of an edge the robot is on the high side of. `stairs_down` from
+4WD:
+
+| | Seeds 0 to 34 |
+|---|---|
+| Law off | 35/35 |
+| Law on | 32/35 |
+| Law on, drop rule 0.8 m | 35/35 |
+
+The rule is the default. `stairs_updown` from 4WD with it is 12/15
+(seeds 0 to 14; without it the same three seeds 3, 10 and 14 fall, and
+with the law off 14/15): there the sampler has been driving since the
+climb, so these falls are its own and at these counts not told from
+chance. `tools/train_policy.py` keeps, from runs recorded without the
+law, the rows on two wheel pairs within 0.8 m of a drop as well.
+
+**Terrain with the calm teacher: the lag at the handover.** Pod rounds
+(`cpu5c`, 32 vCPU), law on, search every 10th replan, drop rule on,
+seeds never used before:
+
+| | `mixed` (180 runs) | Terrain set (80 runs) |
+|---|---|---|
+| t0: calm teacher | 154/180 | 74/80, seeds 1000 to 1004 |
+| Law off | | 76/80, seeds 1000 to 1004 |
+| Calm teacher, `sample_edge_anchor` | | 78/80, seeds 1000 to 1004 |
+| t1: calm teacher, `sample_edge_anchor` | 154/180 | 76/80, seeds 1010 to 1014 |
+
+- The six falls of t0's terrain set were all from 2WD and most at the
+  first edge. The recordings show why: the law follows its goal point
+  about 0.15 m behind while the command speeds up (it does not chase,
+  which is why it is calm); 0.4 m before the edge the sampler takes
+  over and chases that lag, reaching the edge at a hub speed of 0.9 to
+  1.3 m/s leaning 15° to 20°.
+- `mpc.sample_edge_anchor` starts the goal and its target again at the
+  robot's centre of mass when an edge comes within `sample_lead`, so
+  there is no lag to chase. On the same seeds it is 78/80 (two `random`
+  runs from 2WD fall; with the law off four runs do). It changes the
+  goal, which the network gets as input, so teacher and student must
+  agree on it: the setting is stored with a recording and in a
+  network's file. The `mixed` and terrain recordings of t0 are kept
+  aside in `data/t0_noanchor` and not trained on; `data/t0` holds only
+  t0's `surge` runs (flat ground has no edge, so the rule does not
+  matter there): 80 runs at 0.6 and 1.0 m/s, 80/80, peak pitch 13.5°
+  from 2WD and 6.7° from 4WD at 1.0.
+- t1's four terrain falls: `stairs_updown` and `stairs` from 2WD, seed
+  1012, both 2.7 s in and before the first riser; `stairs_updown` and
+  `course` from 4WD.
+- `mixed` is no better with either calm teacher than with the sampler
+  alone: 23 falls in 180 in round 0, 26 in t0, 26 in t1 (2WD 70/90, 4WD
+  84/90). More of the calm teachers' falls come in the first 5 s (5,
+  11, 9). Not looked into.
+- The option stays off by default, and so does `mpc.sample_nominal`:
+  with the drop rule and the anchor the calm teacher is level with the
+  sampler alone on terrain (78/80 and 76/80 on two seed sets against
+  76/80), which is the evidence for a default, but the standard sweep
+  tables of this document were not run again with it.
+
+**Networks c2: the teacher rounds without DAgger** (r0 to r5, c0, c1,
+t0's `surge`, 20 more teacher `surge` runs at 1.0 m/s in
+`data/surge/teacher`, t1; 1324 runs, 1,527,051 actions; laptop sweeps
+at seeds 0 to 4, `surge` at 0.6 and 1.0 m/s, seeds 0 to 9):
+
+| | Flat, `shift`, `roam` | `surge` | Terrain |
+|---|---|---|---|
+| `policy_c2_s0` | 54/55 | 36/40 (4 falls from 2WD at 1.0) | 75/80 |
+| `policy_c2_s1` | 50/55 (`shift` 0/5, ends in 4WD) | 40/40, peak 26.6° / 21.9° at 1.0 | 79/80 |
+
+At 0.6 m/s both are clean; at 1.0 one falls and the other leans twice
+what the teacher does. As on 30 December, the teacher's own runs are
+not enough.
+
+**Round d1: DAgger** (the c2 networks driving half the time,
+`dagger_beta` 0.5, the anchored calm teacher labelling; pod, 67
+minutes): `mixed` seeds 1100 to 1189 (149/180), the terrain set seeds
+1100 to 1104 (77/80), `surge` seeds 1100 to 1119 at 0.6 and 1.0 m/s
+(78/80, one fall from each mode at 1.0), flat, `shift` and `roam` seeds
+1100 to 1104 (55/55). 395 runs.
+
+**Networks d1** (everything above with d1 added: 1719 runs, 2,188,681
+actions; five training seeds, 18 minutes for two side by side on the
+laptop, the sweeps of one network 3.5 minutes; trained for
+`sample_edge_anchor`). `surge` columns are at 1.0 m/s, 2WD / 4WD:
+
+| Seed | Flat, `shift`, `roam` | `surge` | Peak pitch | Largest turn | Terrain |
+|---|---|---|---|---|---|
+| 0 | 51/55 (`shift` 2/5) | 40/40 | 14.2° / 7.7° | 30° / 9° | 76/80 |
+| 1 | 54/55 | 40/40 | 15.1° / 7.5° | 26° / 9° | 74/80 |
+| 2 | 54/55 | 40/40 | 16.2° / 7.8° | 68° / 10° | 79/80 |
+| 3 | 55/55 | 40/40 | 14.3° / 8.0° | 64° / 10° | 72/80 |
+| 4 | 54/55 | 40/40 | 14.8° / 7.4° | 65° / 10° | 76/80 |
+| Calm teacher | | 20/20 | 14° / 8° | 16° / 10° | |
+| `policy_c1_s1` | 54/55 | 20/20 | 27° / 24° | 188° / | 78/80 |
+
+- **Hard acceleration is cured**: no network flips in any of its 40
+  `surge` runs, and at 1.0 m/s all five lean what the teacher leans.
+  One DAgger round did it, as on 30 December; the teacher's runs alone
+  (c2) did not.
+- Flat driving is as calm as round c1 (`drive4` 1.7° / 0.2° to 0.3°,
+  `drive2` 5.3° to 5.7° / 1.8° to 1.9°, `push4` 2.6° to 3.0°, the ramps
+  2.6° to 3.3° and 4.6° to 5.3° peak).
+- **Terrain is not better than round c1** (72 to 79 of 80 over five
+  seeds against 74 to 79): recording terrain with the calm teacher did
+  not raise it. What fails differs by seed: `rampstairs` from 2WD
+  (seeds 0, 1 and 4: falls on the ramp side at 8.9 s, or misses),
+  `stairs` (seed 3: 1/5 from 2WD and 3/5 from 4WD, standing at 0.66 m
+  at the end, in front of the stairs), `random` from 4WD (one or two
+  falls in four of the five).
+- `roam` seed 1 from 2WD falls with four of the five networks, at 26 to
+  27 s, in a change to 2WD asked while driving (the clusters end 250°
+  apart); the teacher passes that run (9.7° peak). The open problem of
+  changes of stance while driving, as before.
+- The one to drive: `policy_d1_s2` (54/55, 40/40, 79/80).
+
+**The pod.** Two `cpu5c` pods of 32 vCPU at $1.12 an hour, $5.02 in
+all (the balance before and after). The first was on a host too slow to
+use: a plain Python loop that takes 0.32 s on the laptop took 14 s
+there (the CPU at 600 MHz, a load average over 140), and single runs
+never finished; it was terminated after 37 minutes ($0.71). A new pod
+of the same type ran the loop in 0.17 s. Time a loop before starting a
+sweep on a new pod. `pkill -f NAME` over SSH also kills the remote
+shell that carries the name in its command line; use
+`ps aux | grep "[t]ools/run_"` and kill by process id. Wall times on
+the good pod: a `mixed` round of 180 runs about 60 minutes on 17 to 22
+jobs, the terrain set of 80 runs 11 minutes alone on 9 jobs and 40
+with the other sweeps beside it, 80 `surge` runs 18 minutes on 5 jobs.
+
+Commands:
+
+    L="--set mpc.sample_nominal=on --set mpc.sample_nominal_every=10"
+    A="$L --set mpc.sample_edge_anchor=true"
+    T="curb stairs_updown stairs_down ramp4 ramp2 rampstairs stairs course random"
+    # hard acceleration: any controller, the same commands for a seed
+    .venv/bin/python tools/run_headless.py surge --controller policy --sweep --seeds 0-9 \
+        --speeds 0.6,1.0 --set mpc.policy_path=data/policy_c1_s1.npz
+    .venv/bin/python tools/run_headless.py surge --controller sampling --sweep --seeds 0-9 \
+        --speeds 1.0 $L --record data/surge/teacher
+    # 4WD descents with and without the drop rule
+    .venv/bin/python tools/run_headless.py stairs_down --modes 4wd --controller sampling \
+        --sweep --seeds 0-34 --speeds 0.4 $L --set mpc.sample_nominal_drop=0
+    # round t0 (pod; of it only the surge runs are trained on)
+    .venv/bin/python tools/run_headless.py surge --controller sampling --sweep \
+        --seeds 1000-1019 --speeds 0.6,1.0 $L --record data/t0
+    # round t1 (pod)
+    .venv/bin/python tools/run_headless.py mixed --controller sampling --sweep \
+        --seeds 1000-1089 --speeds 0.4 $A --record data/t1
+    .venv/bin/python tools/run_headless.py $T --controller sampling --sweep \
+        --seeds 1010-1014 --speeds 0.4 $A --record data/t1
+    .venv/bin/python tools/train_policy.py data/r0 data/r1 data/r2 data/r3 data/r4 data/r5 \
+        data/c0 data/c1 data/t0 data/surge/teacher data/t1 --legacy data/r0 data/r1 \
+        --pending data/r0 data/r1 data/r2 data/r3 --seed 0 --out data/policy_c2_s0.npz   # and --seed 1
+    # round d1 (pod), with D = --controller dagger --sweep $A --set mpc.dagger_beta=0.5
+    #   --record data/d1, P0/P1 = --set mpc.policy_path=data/policy_c2_s0.npz / _s1.npz
+    .venv/bin/python tools/run_headless.py mixed $D $P0 --seeds 1100-1189 --speeds 0.4
+    .venv/bin/python tools/run_headless.py $T $D $P1 --seeds 1100-1104 --speeds 0.4
+    .venv/bin/python tools/run_headless.py surge $D $P1 --seeds 1100-1119 --speeds 0.6,1.0
+    .venv/bin/python tools/run_headless.py flat shift roam $D $P0 --seeds 1100-1104 --speeds 0.4
+    .venv/bin/python tools/train_policy.py data/r0 data/r1 data/r2 data/r3 data/r4 data/r5 \
+        data/c0 data/c1 data/t0 data/surge/teacher data/t1 data/d1 --legacy data/r0 data/r1 \
+        --pending data/r0 data/r1 data/r2 data/r3 --seed 0 --out data/policy_d1_s0.npz   # seeds 0 to 4
+
+### The course made harder (31 December)
+
+At the user's request `course` is now a 20° ramp (10° before), a 10 cm
+curb, and four 12 cm steps up and four down (two of 10 cm before); 8 m
+long. The ramp and the stairs are the course's own (`course_*` in
+`TerrainConfig`), so the other terrains are unchanged. **Every `course`
+row above this section is on the earlier course**, which is still
+`--set terrain.course_ramp_angle_deg=10 --set
+terrain.course_stair_steps=2 --set terrain.course_stair_height=0.1`
+(checked: `policy_d1_s2` from 2WD, seed 0, gives the run of its sweep
+again, 21.8 s and 8.23 m). No recording has a 20° ramp (the `random`
+terrain's go to 15°) or a riser over 10 cm.
+
+Single runs at seed 0, 0.4 m/s, no sweep yet:
+
+| | From 2WD | From 4WD |
+|---|---|---|
+| Sampler | passes, 23.3 s, 32.5° peak | passes, 23.3 s, 44.1° peak |
+| Calm teacher, anchored | passes, 23.5 s, 29.5° peak | not run |
+| `policy_d1_s2` | passes, 24.6 s, 32.7° peak | falls at 7.4 m, on the way down the stairs |
+| Linear MPC | stops in front of the stairs (over `plan_max_height`) | the same |
+
+With 15 cm risers the network stops in front of the stairs from 2WD
+(15 cm is `sample_edge_max`, where the goal no longer goes past an
+edge) and falls on the way down from 4WD.
+
 ### What is next
 
 Not decided. In order of what the rounds point at:
 
--1. **After the calm teacher (30 December).** The 4WD stair descents
-   with the law on (one fall in seven against one in thirty), before
-   `mpc.sample_nominal=on` can be the default or terrain is recorded
-   with it; terrain recorded with the calm teacher (`mixed`, a pod
-   job: 40 `roam` runs alone took 71 minutes on the laptop) and a
-   DAgger round on it; more training seeds for round c1; the last
-   torques as inputs of the network if it stays rougher than the law
-   somewhere; the fall in one `roam` run in ten.
+-1. **After round d1 (31 December).** Hard acceleration and flat
+   driving are at the teacher's level; what is left is terrain and the
+   changes of stance while driving. (a) Whether `mpc.sample_nominal=on`
+   with `sample_edge_anchor` becomes the teacher's default: run the
+   standard flat and terrain sweeps of this document with both (about
+   two hours on the laptop). (b) The networks' terrain failures are
+   those of rounds 1 to 5 (the top of the stairs from 2WD, `random`
+   from 4WD) and move with the training seed: more terrain data did not
+   help, so look at what the network cannot see there before recording
+   more. (c) The change to 2WD while driving that fells `roam` seed 1.
+   (d) The teacher's early falls in `mixed` (9 to 11 of 180 in the
+   first 5 s with the law, 5 without). (e) The last torques as inputs
+   of the network, only if it shows rougher than the law somewhere.
 0. **Decisions for the user after round 4.** `sample_w_stance` does not
    become the default (the stance asked is a recommendation);
    `sample_split` is the default since 29 December (set it false for
@@ -1348,12 +1590,14 @@ before driving, then the final training (15 minutes). Rounds 4 and 5
 with a round 4 network driving, and each trained twice (20 minutes for
 the two side by side). Rounds c0 and c1 (the calm teacher) are recorded
 on the laptop too (85 and 71 minutes) with the commands of that
-section, and each trained in 5 minutes.
+section, and each trained in 5 minutes. Rounds t0, t1 and d1 (31
+December) are pod rounds of about an hour each, d1 with the c2 networks
+driving; `data/` is 1.3 GB with them.
 
 `tools/check_ilqg.py` does not repeat: the 2 s it drives with the polish
 before testing end in another state every run, and about one run in ten
 it lands where a contact changes within the tested stages and prints
-FAILED on the model test (3 of 32 runs on 30 December; 1 of 8 on commit
+FAILED on the model test (3 of 32 runs on 30 December; 1 of 14 on commit
 `92f70b2`, which introduced it). Run it again before reading a failure
 as a regression.
 

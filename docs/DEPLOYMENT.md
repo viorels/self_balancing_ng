@@ -52,7 +52,7 @@ Headless checks (no viewer needed):
 .venv/bin/python tools/run_headless.py all     # balance, drive, transition, push, stairs scenarios
 .venv/bin/python tools/run_headless.py stairs --mode 4wd --speed 0.4 --seed 3   # one reproducible stair run
 .venv/bin/python tools/run_headless.py terrain --sweep   # success rates over seeds, speeds, start modes
-.venv/bin/python tools/run_headless.py course --mode 4wd # ramp, curb and stairs in one run
+.venv/bin/python tools/run_headless.py course --mode 4wd # steep ramp, curb and tall stairs in one run (the MPC stops in front of the stairs: 12 cm risers)
 .venv/bin/python tools/plan_step.py --height 0.10        # print a step plan and replay it
 .venv/bin/python tools/sample_step.py --height 0.10 --view            # sampling planner on a curb, in the viewer
 .venv/bin/python tools/sample_step.py --height 0.10 --steps 4 --view  # ... on a 4-step staircase
@@ -102,10 +102,11 @@ ones the headless scenarios use:
 | `curb` | one riser on to a 2 m plateau, a drop at its end |
 | `ramp` | ramp up, plateau, ramp down |
 | `rampstairs` | ramp up to a plateau, then the stairs |
-| `course` | ramp up and down, a curb with a drop behind it, stairs up and down, in one line (about 7.5 m) |
+| `course` | a 20° ramp up and down, a 10 cm curb with a drop behind it, four 12 cm steps up and four down, in one line (8 m). Its ramp and stairs are steeper and taller than the other terrains' (`course_*` in `config.py`); `--height` and `--slope` set them |
 
 ```bash
-.venv/bin/python tribot_sim.py --terrain course --drive 0.4            # everything in one run, about 60 s
+.venv/bin/python tribot_sim.py --terrain course --drive 0.4            # everything in one run; the MPC stops in front of the 12 cm stairs
+.venv/bin/python tribot_sim.py --terrain course --height 0.10 --slope 10 --drive 0.4   # a gentler course the MPC drives to the end
 .venv/bin/python tribot_sim.py --terrain curb --height 0.08 --drive 0.4
 .venv/bin/python tribot_sim.py --terrain ramp --slope 15 --mode 2wd --drive 0.4
 ```

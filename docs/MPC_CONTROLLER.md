@@ -323,6 +323,15 @@ a run at the slow rate), against 7.0 s in round 1.
 The course is six steps and a ramp in one run: 2WD start 5 / 5 / 4 of 5,
 4WD start 4 / 5 / 2 of 5.
 
+These are results on the course as it was until 31 December 2026 (a 10°
+ramp, two 10 cm steps up and down). The course is now harder: a 20° ramp
+and four 12 cm steps each way (`course_ramp_angle_deg`,
+`course_stair_steps`, `course_stair_height` in `TerrainConfig`). Its
+stairs are above `plan_max_height`, so this controller drives the ramp
+and the curb and then stops in front of them. The earlier course is
+`--set terrain.course_ramp_angle_deg=10 --set terrain.course_stair_steps=2
+--set terrain.course_stair_height=0.1` in `tools/run_headless.py`.
+
 What changed since round 1, each measured on a 100-run subset (seeds 0 to
 4, 0.4 and 1.0 m/s; round 1 scores 79):
 
@@ -645,6 +654,20 @@ which is on):
   - `sample_nominal_every`: while the law drives and stays on offer the
     search runs only every that many replans (10 measured: the flat
     sweep takes 5 minutes instead of about 20, with the same results).
+  - `sample_nominal_drop` (0.8 m): resting on two wheel pairs, the law
+    is also withheld that near an edge the robot stands on the high side
+    of. Handed over only 0.4 m before a drop, `stairs_down` from 4WD
+    fell 3 times in 35; with this rule, as without the law, never.
+  - `mpc.sample_edge_anchor` (off by default): the law follows its goal
+    point about 0.15 m behind while the command speeds up, and when the
+    sampler takes over 0.4 m before an edge it chases that lag (hub
+    speed 0.9 to 1.3 m/s, 15 to 20 degrees of lean) and can fall at the
+    edge. With the option the goal and its target start again at the
+    robot's centre of mass when an edge comes within `sample_lead`. It
+    is part of the goal logic (`GoalDrivenController._move_goal`), which
+    teacher and network share: a recording notes it (`anchor` in its
+    meta), `tools/train_policy.py` writes it into the network's file,
+    and the `policy` controller sets it from that file.
   - With `'off'` the controller is the committed one to the digit.
   - The law's rollout reads the stance from each cluster on its own
     (after a split move the two stand 120 degrees apart, and their mean
@@ -662,7 +685,13 @@ The data and the student:
   torques. `tools/run_headless.py --record DIR` writes one `.npz` per
   run; the `mixed` scenario is a random terrain driven with speeds,
   stops, pushes and mode changes drawn from the seed, and `roam` is the
-  same on flat ground.
+  same on flat ground. `surge` is hard acceleration and braking on flat
+  ground: for 20 s the command jumps every 1 to 2.5 s between 0, the
+  speed given (`--speed`, the gamepad's limit is 1.0 m/s), half of it
+  backward and speeds between; the commands depend only on the seed, so
+  every controller gets the same ones. Every run reports `turn`, the
+  furthest a cluster turned from where it started (120 degrees is one
+  flip of the triplet); the sweep table shows the largest.
 - **Inputs** (`controllers/policy_obs.py`, 20 numbers): body pitch and
   rate, speed (both in the robot's own vertical plane, whichever way it
   has turned), cluster angle (as `sin 3c`, `cos 3c`) and rate, hub height,

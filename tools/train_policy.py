@@ -44,8 +44,9 @@ Usage:
 
 If any run was recorded with `mpc.sample_nominal=on` (the sampler hands
 open floor to the linear law, which is calm), the other runs keep only
-the rows that teacher leaves to the sampler: within 0.4 m of an edge, or
-not in the stance asked (`law_rows`).  Their other rows are the old
+the rows that teacher leaves to the sampler: within 0.4 m of an edge
+(0.8 m of a drop when resting on two wheel pairs), or not in the stance
+asked (`law_rows`).  Their other rows are the old
 teacher's restless answer to a question the law now answers.
 
 If any run was recorded with `mpc.sample_split` (three labels a row), the
@@ -95,6 +96,7 @@ def recompute(z, meta, split: bool = False):
 TURNED = 0.1        # rad: a legacy row past this heading is left out
 RISE_TIME = 0.8     # s: a legacy row that waits longer for the rise, too
 RISE_CLEAR = 0.4    # m to the nearest edge: open floor (mpc.sample_lead)
+DROP_CLEAR = 0.8    # m to a drop, resting on two pairs (sample_nominal_drop)
 
 
 def stale_rows(z, obs, turned_too: bool, rise_time: float = RISE_TIME):
@@ -145,7 +147,13 @@ def law_rows(obs):
     col = {n: obs[:, i] for i, n in enumerate(OBS_NAMES)}
     up = col['above'] > -0.03                   # on one wheel pair
     asked_up = col['rest4'] < 0.5
-    return (up == asked_up) & (
+    # Resting on two pairs it is withheld further from an edge the robot
+    # is on the high side of (height changes are those met driving forward).
+    drop = np.zeros(len(obs), bool)
+    for k in ('1', '2'):
+        drop |= (col['ahead' + k + '_d'] < DROP_CLEAR) & (col['ahead' + k + '_dz'] < 0.0)
+        drop |= (col['behind' + k + '_d'] < DROP_CLEAR) & (col['behind' + k + '_dz'] > 0.0)
+    return (up == asked_up) & ~(drop & ~up) & (
         np.minimum(col['ahead1_d'], col['behind1_d']) > RISE_CLEAR)
 
 
@@ -254,6 +262,12 @@ def main():
     X, Y, run, files, split = load(args.dirs, args.recompute, args.legacy,
                                    args.waiting, args.pending,
                                    args.keep_floor)
+    # The goal logic of the runs (`mpc.sample_edge_anchor`) goes with the
+    # network: the controller runs it with the same.
+    anchor = any(json.loads(str(np.load(f)['meta'])).get('anchor')
+                 for f in files)
+    if anchor:
+        print('trained for mpc.sample_edge_anchor')
     out_names = ('u_d', 'u_t', 'split')[:Y.shape[1]]
     # Rows where a split move is on are few: they count more.
     W = np.where(Y[:, 2] > 0.5, args.boost, 1.0) if split \
@@ -312,7 +326,7 @@ def main():
     lin = [m for m in net if isinstance(m, nn.Linear)]
     policy = Policy([m.weight.detach().numpy().T.astype(float) for m in lin],
                     [m.bias.detach().numpy().astype(float) for m in lin],
-                    mean, std, obs_names(split))
+                    mean, std, obs_names(split), anchor)
     policy.save(args.out)
     # The saved network, run the way the controller runs it.
     err = policy(X[val]) - Y[val]

@@ -288,6 +288,22 @@ class MPCConfig:
     sample_nominal_every: int = 1      # while the law drives and stays on
                                        #    offer, search only every so many
                                        #    replans
+    sample_nominal_drop: float = 0.8   # m (0: off): resting on two wheel
+                                       #    pairs, the law is also withheld
+                                       #    this near an edge the robot stands
+                                       #    on the high side of (handed over
+                                       #    0.4 m before a drop, `stairs_down`
+                                       #    from 4WD fell 3 times in 35; with
+                                       #    this, as without the law, never)
+    sample_edge_anchor: bool = False   # coming within `sample_lead` of an
+                                       #    edge, the goal starts again at the
+                                       #    robot: the lag the calm law lets
+                                       #    build up while speeding up is
+                                       #    dropped, not chased at the edge.
+                                       #    Part of the goal logic, so a
+                                       #    network is run with the setting
+                                       #    it was trained with (its file
+                                       #    says which)
     sample_edge_max: float = 0.15      # m, the goal does not go past a riser
                                        #    or a drop taller than this
     sample_edge_stop: float = 0.15     # m, and stops this far in front of it
@@ -521,6 +537,12 @@ class TerrainConfig:
     ramp_plateau_length: float = 0.6   # m of level ground at the top
     ramp_descend: bool = True          # mirror ramp down behind the plateau
     # Course ('course': ramp, curb with a drop behind it, stairs up and down)
+    # The ramp and the stairs of the course are its own: steeper, taller and
+    # more of them than the single-feature terrains above.  The curb keeps
+    # `stair_step_height`.
+    course_ramp_angle_deg: float = 20.0  # deg
+    course_stair_steps: int = 4        # steps up, and as many down
+    course_stair_height: float = 0.12  # m, riser of the course's stairs
     course_gap: float = 1.0            # m of level ground between features
     course_curb_length: float = 1.0    # m on top of the curb
     # Random ('random': a seeded mix of risers, drops, ramps and stairs)

@@ -100,6 +100,7 @@ class GoalDrivenController(BalanceControllerBase):
         self.replan = float(m.sample_replan)
         self.lead = float(m.sample_lead)
         self.cruise = float(m.sample_cruise)
+        self.edge_anchor = bool(m.sample_edge_anchor)
         self.edge_stop = float(m.sample_edge_stop)
         self.edge_stop_2wd = float(m.sample_edge_stop_2wd)
         self.theta_cutoff = float(m.theta_cutoff)
@@ -143,6 +144,7 @@ class GoalDrivenController(BalanceControllerBase):
         self._trip_L = self._trip_R = 0.0
         self._v_ref = 0.0
         self._goal_speed = 0.0         # how fast the goal is moving
+        self._clear = True             # no edge within `lead` at the last tick
         self._split_rest = 0.0         # the split setpoint between moves
         self._split_t0 = None          # when the move that is on started
         self._split_free = -math.inf   # no new move before this time
@@ -299,6 +301,13 @@ class GoalDrivenController(BalanceControllerBase):
         """Advance the target by the velocity command and the goal towards
         the target; returns the goal's limits."""
         v = self._velocity_command
+        if self.edge_anchor:
+            # Coming up to an edge, the goal starts again at the robot.
+            e = self.pm.edges[:, 0]
+            clear = not e.size or float(np.abs(e - d).min()) > self.lead
+            if self._clear and not clear:
+                self.target_position = self.goal = com
+            self._clear = clear
         if v != 0.0:
             # A robot that is held up does not wind the target up.
             self.target_position = float(np.clip(
@@ -419,6 +428,7 @@ class SamplingBalanceController(GoalDrivenController):
                              f"mpc.sample_refine '{m.sample_refine}'")
         self.nominal = m.sample_nominal
         self.law_every = max(1, int(m.sample_nominal_every))
+        self.law_drop = float(m.sample_nominal_drop)
         self.law = None
         if self.nominal != 'off':
             if self.sampler.servo is None:
@@ -507,8 +517,15 @@ class SamplingBalanceController(GoalDrivenController):
             self.sampler.law_four = self.law.stance(s)
             # It knows nothing of edges or of a change of stance: it is
             # on offer on open floor, in the stance asked, between moves.
+            # Resting on two pairs it is also withheld further from a
+            # drop (`sample_nominal_drop`).
+            drop = False
+            if self.law_drop > 0.0 and on_two and e.size:
+                ed = self.pm.edges
+                drop = bool(np.any(((ed[:, 0] - d) * ed[:, 1] < 0.0)
+                                   & (np.abs(ed[:, 0] - d) < self.law_drop)))
             self.sampler.law_ok = (self._split_t0 is None and clear
-                                   and on_two == self.rest4)
+                                   and on_two == self.rest4 and not drop)
             # While it drives and stays on offer there is little to
             # find: search only every `sample_nominal_every`-th time.
             if self.sampler.on_law and self.sampler.law_ok \

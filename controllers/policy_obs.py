@@ -107,7 +107,8 @@ class Policy:
     tanh on the output, which is the torques as fractions of their
     limits."""
 
-    def __init__(self, weights, biases, mean, std, names=OBS_NAMES):
+    def __init__(self, weights, biases, mean, std, names=OBS_NAMES,
+                 anchor: bool = False):
         self.W = [np.asarray(w, float) for w in weights]
         self.b = [np.asarray(v, float) for v in biases]
         self.mean = np.asarray(mean, float)
@@ -116,6 +117,8 @@ class Policy:
         # Trained with `mpc.sample_split`: three more inputs, one more
         # output.
         self.split = self.names == obs_names(True)
+        # Trained on runs with `mpc.sample_edge_anchor` (goal logic).
+        self.anchor = bool(anchor)
 
     @classmethod
     def load(cls, path: str) -> 'Policy':
@@ -127,13 +130,15 @@ class Policy:
                              'policy_obs.observe gives')
         return cls([z[f'W{i}'] for i in range(n)],
                    [z[f'b{i}'] for i in range(n)], z['obs_mean'],
-                   z['obs_std'], names)
+                   z['obs_std'], names,
+                   bool(z['anchor']) if 'anchor' in z.files else False)
 
     def save(self, path: str) -> None:
         arrays = {f'W{i}': w for i, w in enumerate(self.W)}
         arrays.update({f'b{i}': v for i, v in enumerate(self.b)})
         np.savez(path, layers=len(self.W), obs_names=np.array(self.names),
-                 obs_mean=self.mean, obs_std=self.std, **arrays)
+                 obs_mean=self.mean, obs_std=self.std, anchor=self.anchor,
+                 **arrays)
 
     def __call__(self, obs):
         x = (np.asarray(obs, float) - self.mean) / self.std

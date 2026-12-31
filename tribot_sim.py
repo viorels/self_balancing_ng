@@ -13,7 +13,8 @@ USAGE:
                           [--policy NPZ] [--terrain-seed N]
 
     --terrain     flat, stairs, stairs_updown, stairs_down, curb, ramp,
-                  rampstairs, course (ramp, curb and stairs in one line) or
+                  rampstairs, course (a steep ramp, a curb and tall stairs
+                  in one line) or
                   random (a seeded mix of them, --terrain-seed N);
                   default: the terrain configured in config.py
     --controller  mpc (default), lqr, sampling: the predictive sampler
